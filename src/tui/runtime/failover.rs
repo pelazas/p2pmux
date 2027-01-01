@@ -132,11 +132,17 @@ impl SharedLayoutRuntime {
     /// The reverse matters just as much: one peer reattaching clears the clock. A coordinator
     /// whose relay blipped for ten seconds must not spend the next five minutes preparing to
     /// hand over a session it never actually lost.
+    ///
+    /// Losing the room takes having had it. Issue #179: a member that had just taken over
+    /// still listed the coordinator it replaced, saw nobody attached, and froze the layout it
+    /// had taken over to unfreeze.
     fn note_isolation(&mut self) {
         let SharedControl::Host(host) = &self.control else {
             return;
         };
-        let alone = self.tui.snapshot().members.len() > 1 && host.connected_peers() == 0;
+        let attached = host.connected_peers() > 0;
+        self.had_peers |= attached;
+        let alone = self.had_peers && !attached && self.tui.snapshot().members.len() > 1;
         match (alone, self.coordinator_lost_at) {
             (true, None) => self.note_coordinator_lost(),
             (false, Some(_)) => {
@@ -287,6 +293,7 @@ impl SharedLayoutRuntime {
         }
         self.coordinator_lost_at = None;
         self.rejoin_deadline = None;
+        self.had_peers = false;
         Ok(())
     }
 
@@ -495,8 +502,11 @@ impl SharedLayoutRuntime {
             changed = true;
             let success = match rejoin.result {
                 Ok(success) => success,
+                // A dial still open when this node took over says nothing about the session now.
                 Err(error) => {
-                    self.status = format!("coordinator unreachable: {error}");
+                    if self.coordinator_lost_at.is_some() {
+                        self.status = format!("coordinator unreachable: {error}");
+                    }
                     continue;
                 }
             };

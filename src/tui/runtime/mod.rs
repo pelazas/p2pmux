@@ -160,6 +160,8 @@ pub struct SharedLayoutRuntime {
     /// cannot tell that from every member leaving at once, and both are the same state --
     /// this node is alone and the session may have moved on without it.
     pub(in crate::tui) coordinator_lost_at: Option<Instant>,
+    /// Whether anybody has attached to this node since it became the coordinator.
+    pub(in crate::tui) had_peers: bool,
     /// The name of a coordinator that left on purpose, until somebody replaces it.
     pub(in crate::tui) coordinator_left: Option<String>,
     /// Why there is no session left to be in, once that is so.
@@ -340,6 +342,7 @@ impl SharedLayoutRuntime {
             seen_agent_generations: BTreeMap::new(),
             presence: Vec::new(),
             coordinator_lost_at: None,
+            had_peers: false,
             coordinator_left: None,
             ended: None,
             grace: crate::failover::configured_grace(),
@@ -1400,6 +1403,74 @@ mod tests {
             }
             dispatcher.abort();
         }
+    }
+
+    /// Issue #179: a survivor took the session over and then refused every split, because it
+    /// took the machine it had replaced for a room it had lost.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lone_survivor_that_takes_over_can_edit_the_layout() {
+        let host = SharedLayoutHost::with_display_name(
+            HostSession::from_transport(loopback_transport().await).expect("host session"),
+            String::from("box"),
+            1,
+            1,
+        )
+        .expect("shared host");
+        let dispatcher = host
+            .incoming_dispatcher(host.pane_server())
+            .expect("single dispatcher");
+        let dispatcher = tokio::spawn(async move { dispatcher.accept_loop().await });
+        let mut member =
+            crate::session::join_layout(loopback_transport().await, host.ticket().clone())
+                .await
+                .expect("member joins");
+        let LayoutControlEvent::Snapshot(snapshot) = member.events.recv().await.expect("snapshot")
+        else {
+            panic!("member must receive snapshot first");
+        };
+        let session_id = host.ticket().session_id().to_vec();
+        let panes = member.pane_server(session_id.clone()).expect("pane server");
+        let mut runtime = SharedLayoutRuntime::member_from_state(
+            member,
+            panes,
+            session_id,
+            snapshot.state.expect("state"),
+            tokio::runtime::Handle::current(),
+        )
+        .expect("member runtime");
+        runtime.grace = Duration::from_millis(300);
+
+        // Gone without a word. The dial the survivor opens in the meantime fails late.
+        dispatcher.abort();
+        host.close().await;
+        for _ in 0..200 {
+            runtime.drain().expect("drain");
+            if matches!(runtime.control, super::SharedControl::Host(_)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            matches!(runtime.control, super::SharedControl::Host(_)),
+            "the survivor took over"
+        );
+        runtime
+            .rejoin_tx
+            .send(super::failover::Rejoin {
+                peer_id: Vec::new(),
+                result: Err(String::from("timed out")),
+            })
+            .expect("the late failure is delivered");
+        for _ in 0..10 {
+            runtime.drain().expect("drain");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!runtime.structural_edits_frozen());
+        assert!(
+            !runtime.status().contains("unreachable"),
+            "{}",
+            runtime.status()
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

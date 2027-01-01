@@ -178,7 +178,8 @@ What stops is everything structural: splits, new tabs, renames, deletes, and new
 footer says so rather than leaving a request to hang.
 
 After five minutes without the coordinator, the earliest-joined survivor takes the role over and
-structure works again. Members further down the join order wait an extra three seconds each and
+structure works again. The five minutes start when the link is given up on, which is up to half a
+minute after the last word from the coordinator. Members further down the join order wait an extra three seconds each and
 follow the first takeover they see instead of starting their own, so a room settles on one
 coordinator without anyone voting. A coordinator that merely blinked, from a relay hiccup or a lid
 closed for a minute, keeps the role, and one peer reattaching cancels the clock. A coordinator
