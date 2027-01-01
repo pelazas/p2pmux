@@ -52,6 +52,8 @@ impl MultiPaneTui {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent, area: Rect) -> KeyHandling {
+        // Taken by whatever key comes next, so only the very next one counts.
+        let just_opened = self.chord_opened_at.take();
         // Ctrl+Q outranks every other modal: it is the way out of a dialog you
         // opened by accident as much as the way out of the session.
         if is_quit(key) {
@@ -153,6 +155,15 @@ impl MultiPaneTui {
             self.exit_chord_mode();
             return KeyHandling::Consumed(vec![]);
         }
+        // Opening a pane ends the mode, and Esc is how everyone leaves a mode.
+        // Sent to the shell that has just started, it turned the next thing
+        // typed into `cho after`.
+        if key.code == KeyCode::Esc
+            && key.modifiers.is_empty()
+            && just_opened.is_some_and(|opened| opened.elapsed() < CHORD_IDLE_TIMEOUT)
+        {
+            return KeyHandling::Consumed(vec![]);
+        }
         if matches!(self.chord_mode, ChordMode::None | ChordMode::Pane) && is_focus_arrow(key) {
             self.touch_chord_activity();
             return KeyHandling::Consumed(self.move_focus(key.code, area).into_iter().collect());
@@ -188,6 +199,12 @@ impl MultiPaneTui {
                 self.touch_chord_activity();
             } else {
                 self.exit_chord_mode();
+            }
+            if matches!(
+                intent,
+                Some(UiIntent::CreatePane { .. } | UiIntent::CreateTab { .. })
+            ) {
+                self.chord_opened_at = Some(Instant::now());
             }
             if let Some(handling) = self.close_exited_pane(intent.as_ref()) {
                 return handling;
@@ -535,6 +552,55 @@ mod tests {
                 second: Box::new(split_leaf(*second, target, axis, new)),
             },
             leaf => leaf,
+        }
+    }
+
+    /// Issue #162: Esc after a split reached the new shell and ate a letter.
+    #[test]
+    fn an_escape_right_after_opening_a_pane_stays_out_of_it() {
+        let area = Rect::new(0, 0, 80, 24);
+        let plain = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        for (mode, command) in [('p', 'r'), ('p', 'n'), ('t', 'n')] {
+            let mut tui = MultiPaneTui::new(split_layout()).expect("valid layout");
+            let open = |tui: &mut MultiPaneTui| {
+                tui.handle_key(
+                    KeyEvent::new(KeyCode::Char(mode), KeyModifiers::CONTROL),
+                    area,
+                );
+                assert!(matches!(
+                    tui.handle_key(plain(KeyCode::Char(command)), area),
+                    KeyHandling::Consumed(intents) if intents.len() == 1
+                ));
+            };
+            open(&mut tui);
+            assert_eq!(
+                tui.handle_key(plain(KeyCode::Esc), area),
+                KeyHandling::Consumed(vec![])
+            );
+            assert_eq!(
+                tui.handle_key(plain(KeyCode::Esc), area),
+                KeyHandling::Forward,
+                "a second one is meant for the pane"
+            );
+
+            open(&mut tui);
+            assert_eq!(
+                tui.handle_key(plain(KeyCode::Char('x')), area),
+                KeyHandling::Forward
+            );
+            assert_eq!(
+                tui.handle_key(plain(KeyCode::Esc), area),
+                KeyHandling::Forward,
+                "typing first means the Esc is the pane's"
+            );
+
+            open(&mut tui);
+            tui.chord_opened_at = Instant::now().checked_sub(CHORD_IDLE_TIMEOUT);
+            assert_eq!(
+                tui.handle_key(plain(KeyCode::Esc), area),
+                KeyHandling::Forward,
+                "long enough afterwards it is no longer about the mode"
+            );
         }
     }
 
