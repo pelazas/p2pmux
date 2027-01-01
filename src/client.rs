@@ -1887,7 +1887,12 @@ impl StopSignals {
     fn catch() -> Self {
         static WATCHER: std::sync::Once = std::sync::Once::new();
         WATCHER.call_once(|| {
-            thread::spawn(watch_stop_signals);
+            let (ready, watching) = mpsc::channel();
+            thread::spawn(move || watch_stop_signals(ready));
+            // The caller is about to change the terminal. Until the handlers are in
+            // place a signal still ends the process on the spot and leaves it
+            // changed. An error means they could not be set up at all.
+            let _ = watching.recv();
         });
         STOP_SIGNAL.store(0, Ordering::Release);
         HOLDS_TERMINAL.store(true, Ordering::Release);
@@ -1909,7 +1914,7 @@ impl Drop for StopSignals {
 ///
 /// With no terminal to hand back, or when a second signal says the first was
 /// not enough, it ends the process itself.
-fn watch_stop_signals() {
+fn watch_stop_signals(ready: mpsc::Sender<()>) {
     use tokio::signal::unix::{SignalKind, signal};
     let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1925,6 +1930,7 @@ fn watch_stop_signals() {
         ) else {
             return;
         };
+        let _ = ready.send(());
         loop {
             let kind = tokio::select! {
                 _ = terminate.recv() => SignalKind::terminate(),

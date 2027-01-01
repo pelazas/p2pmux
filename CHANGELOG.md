@@ -11,6 +11,10 @@ enrolment token — and a peer on the wrong side of it is refused rather than ha
 v0.1.10 that refusal says so in as many words, naming both protocol numbers and which machine is the
 old one; older peers still report it as a host they could not reach.
 
+## Unreleased
+
+- A signal that arrives while p2pmux is still starting no longer leaves the terminal broken.
+
 ## v0.1.18 — 2027-01-01
 
 Mostly fixes: sessions end and resume cleanly, full-screen programs behave, and an idle session
