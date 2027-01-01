@@ -2729,7 +2729,7 @@ dependencies = [
 
 [[package]]
 name = "p2pmux"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "aes-gcm",
  "base64",
@@ -2742,6 +2742,7 @@ dependencies = [
  "iroh",
  "libc",
  "nix 0.28.0",
+ "p2pmux-vt100",
  "portable-pty",
  "postcard",
  "prost",
@@ -2755,7 +2756,15 @@ dependencies = [
  "toml",
  "toml_edit 0.22.27",
  "unicode-width",
- "vt100",
+]
+
+[[package]]
+name = "p2pmux-vt100"
+version = "0.16.2"
+dependencies = [
+ "itoa",
+ "unicode-width",
+ "vte",
 ]
 
 [[package]]
@@ -4662,15 +4671,6 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
-
-[[package]]
-name = "vt100"
-version = "0.16.2"
-dependencies = [
- "itoa",
- "unicode-width",
- "vte",
-]
 
 [[package]]
 name = "vte"

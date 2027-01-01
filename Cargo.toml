@@ -1,6 +1,6 @@
 [package]
 name = "p2pmux"
-version = "0.1.17"
+version = "0.1.18"
 edition = "2024"
 rust-version = "1.91"
 description = "A peer-to-peer terminal multiplexer where every pane runs on its owner's machine"
@@ -44,5 +44,5 @@ sysinfo = "0.37"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time", "sync", "net", "io-util"] }
 toml = "0.8"
 toml_edit = "0.22"
-vt100 = { path = "vendor/vt100", version = "0.16.2" }
+vt100 = { package = "p2pmux-vt100", path = "vendor/vt100", version = "0.16.2" }
 unicode-width = "0.2"
