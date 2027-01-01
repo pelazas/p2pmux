@@ -58,6 +58,8 @@ pub struct SharedLayoutRuntime {
     pub(in crate::tui) subscription_rx:
         tokio::sync::mpsc::UnboundedReceiver<(PaneId, Result<GuestPane, String>)>,
     pub(in crate::tui) pending_create: Option<PendingCreate>,
+    /// The pane whose refused input `status` is about, and what it says.
+    pub(in crate::tui) refused_input: Option<(PaneId, String)>,
     pub(in crate::tui) ctl_waiting: BTreeSet<u64>,
     pub(in crate::tui) ctl_results: BTreeMap<u64, Result<u64, String>>,
     /// A terminal another machine of yours asked for here, waiting for the
@@ -282,6 +284,7 @@ impl SharedLayoutRuntime {
             subscription_tx,
             subscription_rx,
             pending_create: None,
+            refused_input: None,
             ctl_waiting: BTreeSet::new(),
             ctl_results: BTreeMap::new(),
             pending_remote: None,
@@ -743,6 +746,91 @@ mod tests {
         assert_eq!(row_for(4244).pane_label, "session dakar");
         assert!(!row_for(4242).in_another_session());
         assert_eq!(row_for(4242).pane_label, "not in p2pmux");
+    }
+
+    /// A coordinator with one shell of its own and nobody else in the session.
+    async fn hosting_runtime() -> SharedLayoutRuntime {
+        let host = SharedLayoutHost::new(
+            HostSession::from_transport(loopback_transport().await).expect("host session"),
+            2,
+            8,
+        )
+        .expect("shared host");
+        let pane_server = host.pane_server();
+        let host_id = host.ticket().endpoint_addr().id.as_bytes().to_vec();
+        let initial = SharedLocalPane::spawn(1, 2, 8, host_id.clone()).expect("initial pty");
+        pane_server
+            .register_local_pane(
+                PaneDescriptor {
+                    pane_id: 1,
+                    host_peer_id: host_id,
+                    grid_rows: 2,
+                    grid_cols: 8,
+                    title: None,
+                    locked: false,
+                    exited: false,
+                },
+                initial.channels(),
+            )
+            .expect("initial pane registered");
+        let state = host
+            .session_snapshot()
+            .expect("snapshot")
+            .state
+            .expect("layout state");
+        let snapshot = layout_snapshot_from_state(&state).expect("render layout");
+        SharedLayoutRuntime::host(
+            host,
+            pane_server,
+            snapshot,
+            initial,
+            String::from("TESTCODE"),
+            None,
+            tokio::runtime::Handle::current(),
+        )
+        .expect("runtime")
+    }
+
+    /// Issue #164: keys typed into a pane somebody else holds vanished.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn input_refused_by_a_held_pane_says_who_has_it_until_it_is_free() {
+        use crate::lease::LeaseManager;
+        let mut runtime = hosting_runtime().await;
+        let guest = vec![7; 32];
+        runtime.local.get_mut(&1).expect("pane").lease =
+            LeaseManager::new(guest, std::time::Instant::now());
+
+        runtime
+            .node_input(Some(1), b"\x1b[<35;1;1M".to_vec())
+            .expect("a mouse report");
+        assert_eq!(runtime.status(), "", "moving the mouse is not typing");
+
+        runtime
+            .node_input(Some(1), b"echo hi\r".to_vec())
+            .expect("input");
+        assert!(
+            runtime
+                .status()
+                .ends_with("your input was not sent; it frees up 30s after they stop"),
+            "{}",
+            runtime.status()
+        );
+        runtime.drain().expect("drain");
+        assert!(!runtime.status().is_empty(), "still held, so still true");
+
+        let _ = runtime
+            .local
+            .get_mut(&1)
+            .expect("pane")
+            .lease
+            .clear_controller(std::time::Instant::now());
+        assert!(runtime.drain().expect("drain"));
+        assert_eq!(runtime.status(), "");
+
+        runtime
+            .node_input(Some(1), b"echo hi\r".to_vec())
+            .expect("input");
+        assert_eq!(runtime.status(), "", "a free pane takes it");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

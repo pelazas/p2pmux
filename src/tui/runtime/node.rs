@@ -13,6 +13,7 @@ use ratatui::layout::Rect;
 use crate::{
     agent_detect::{AgentKind, AgentState},
     layout::{LayoutSnapshot, PaneId, TabId},
+    lease::IDLE_AFTER,
     local_ipc::AgentOverlaySnapshotRow,
     protocol::{
         AgentRoster, AgentRosterState, MAX_AGENT_CWD_BYTES, MAX_AGENT_MESSAGE_BYTES, Presence,
@@ -30,6 +31,14 @@ use crate::{
 };
 
 use super::SharedLayoutRuntime;
+
+/// Whether these bytes are the terminal reporting a mouse or a focus change,
+/// rather than something a person typed.
+fn is_terminal_report(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\x1b[<")
+        || bytes.starts_with(b"\x1b[M")
+        || matches!(bytes, b"\x1b[I" | b"\x1b[O")
+}
 
 impl SharedLayoutRuntime {
     /// Node-facing non-terminal operations. Kept small while the old foreground adapter is
@@ -54,6 +63,7 @@ impl SharedLayoutRuntime {
         if !self.input_allowed(pane_id) {
             return Ok(None);
         }
+        self.note_refused_input(pane_id, &bytes);
         if let Some(pane) = self.local.get_mut(&pane_id) {
             pane.input(bytes.clone())?;
         }
@@ -62,6 +72,57 @@ impl SharedLayoutRuntime {
         }
         self.tui.reset_scrollback(pane_id);
         Ok(Some(pane_id))
+    }
+
+    /// Whoever else is typing in `pane_id`, and so whose turn it is.
+    fn other_controller(&self, pane_id: PaneId) -> Option<Vec<u8>> {
+        let view = match (self.local.get(&pane_id), self.remote.get(&pane_id)) {
+            (Some(pane), _) => pane.view_state(),
+            (None, Some(pane)) => pane.view_state(),
+            (None, None) => return None,
+        };
+        view.controller_peer_id
+            .filter(|_| view.controller_active)
+            .filter(|peer| !peer.is_empty() && *peer != self.control.peer_id())
+    }
+
+    /// Say so when `bytes` are about to be dropped because the pane is taken.
+    ///
+    /// The lease is meant to protect whoever is typing, and it did that by
+    /// throwing away everyone else's keys without a word. Only for what a
+    /// person typed: a mouse moving over the pane is not somebody trying to
+    /// take it.
+    fn note_refused_input(&mut self, pane_id: PaneId, bytes: &[u8]) {
+        if is_terminal_report(bytes) {
+            return;
+        }
+        let Some(controller) = self.other_controller(pane_id) else {
+            return;
+        };
+        let name = sanitize_single_line(&member_label(&controller, &self.tui.snapshot().members));
+        let notice = format!(
+            "{name} is typing in this pane, so your input was not sent; it frees up {}s after they stop",
+            IDLE_AFTER.as_secs()
+        );
+        self.status = notice.clone();
+        self.refused_input = Some((pane_id, notice));
+    }
+
+    /// Take that notice down once the pane is free, or somebody else's news has
+    /// replaced it. Returns whether the status changed.
+    pub(in crate::tui) fn retire_refused_input(&mut self) -> bool {
+        let Some((pane_id, notice)) = self.refused_input.as_ref() else {
+            return false;
+        };
+        let current = self.status == *notice;
+        if current && self.other_controller(*pane_id).is_some() {
+            return false;
+        }
+        self.refused_input = None;
+        if current {
+            self.status.clear();
+        }
+        current
     }
 
     pub fn release_all_local_control(&mut self) -> Result<(), Box<dyn Error>> {
