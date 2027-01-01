@@ -78,6 +78,7 @@ impl SharedLayoutRuntime {
                 ticket,
             } => self.consider_fleet_invite(&from_peer_id, &ticket),
             LayoutControlEvent::Disconnected => self.note_coordinator_lost(),
+            LayoutControlEvent::CoordinatorLeft => self.note_coordinator_left(),
         }
         Ok(())
     }
