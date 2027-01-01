@@ -497,6 +497,10 @@ pub fn run_on(
     // forwarded, and that gap is the only evidence the node is behind.
     let mut node_viewport = (initial_cols, initial_rows);
     let mut last_size_check: Option<Instant> = None;
+    // The zoom the node last heard about. Compared once a pass rather than
+    // hooked into the key, because a zoom also ends by itself: opening Home,
+    // moving focus, switching tab and clicking another pane all clear it.
+    let mut node_zoom = None;
 
     'attached: loop {
         if stop_signals.received().is_some() {
@@ -935,6 +939,20 @@ pub fn run_on(
         }
         if tui.is_some() {
             replay_early_input(&mut pending_wake, &mut early_input);
+        }
+        if let Some(view) = tui.as_ref()
+            && view.zoomed_pane() != node_zoom
+        {
+            node_zoom = view.zoomed_pane();
+            let (cols, rows) = node_viewport;
+            write_message(
+                &mut stream,
+                &ClientMessage::Zoom {
+                    pane_id: node_zoom,
+                    cols,
+                    rows,
+                },
+            )?;
         }
         if let Some(view) = tui.as_ref() {
             let reports = screens

@@ -1,7 +1,7 @@
 //! Applying layout state and turning UI intents into coordinator requests.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     error::Error,
     io,
     path::PathBuf,
@@ -26,11 +26,15 @@ use crate::{
     },
     tui::{
         UiIntent,
-        geometry::{area_from_terminal_size, grid_for_pane, visible_leaf_panes},
+        geometry::{
+            allocate_node_with_preview, area_from_terminal_size, grid_for_pane, visible_leaf_panes,
+        },
+        member_label,
         pane::{
             control::{PendingCreate, SharedControl},
             local::SharedLocalPane,
         },
+        text::sanitize_single_line,
     },
 };
 
@@ -321,7 +325,13 @@ impl SharedLayoutRuntime {
         self.subscriptions.nudge();
         self.start_eligible_subscriptions();
         self.refresh_local_views();
-        if let Some(area) = area_from_terminal_size(terminal::size()) {
+        // What the client said, when there is one. This process may have no
+        // terminal to ask, or be left with one somebody has since walked away
+        // from.
+        if let Some(area) = self
+            .viewport
+            .or_else(|| area_from_terminal_size(terminal::size()))
+        {
             self.reflow_local_panes(area)?;
         }
         if snapshot.revision > prior_revision {
@@ -333,9 +343,119 @@ impl SharedLayoutRuntime {
     pub(in crate::tui) fn reflow_local_panes(&mut self, area: Rect) -> Result<(), Box<dyn Error>> {
         // `layout_geometry`, not `geometry`: a zoom is drawn full-screen on
         // this client and must not become the size of the PTY everyone shares.
-        let geometry = self.tui.layout_geometry(area);
+        // Unless nobody else is looking, which is what `zoomed_rect` answers.
+        let mut panes = self.tui.layout_geometry(area).panes;
+        panes.extend(self.zoomed_rect(area));
+        self.resize_local_panes(panes)
+    }
+
+    /// The whole content area, for a zoomed pane that may have all of it.
+    fn zoomed_rect(&self, area: Rect) -> Option<(PaneId, Rect)> {
+        let pane_id = self.zoom.pane.filter(|_| self.zoom.alone)?;
+        Some((pane_id, self.tui.layout_geometry(area).content))
+    }
+
+    /// Whether another member is looking at the tab `pane_id` is in.
+    ///
+    /// A member that has not said where it is looking counts as one that is:
+    /// taking the terminal away from somebody is worse than a smaller zoom.
+    fn others_see(&self, pane_id: PaneId) -> bool {
+        let layout = self.tui.snapshot();
+        let Some(tab) = layout
+            .tabs
+            .iter()
+            .find(|tab| tab.root.leaf_depth(pane_id).is_some())
+        else {
+            return false;
+        };
+        let here = self.control.peer_id();
+        layout
+            .members
+            .iter()
+            .filter(|member| member.peer_id != here)
+            .any(|member| {
+                self.presence
+                    .iter()
+                    .find(|entry| entry.peer_id == member.peer_id)
+                    .is_none_or(|entry| entry.attached && entry.tab_id == tab.tab_id)
+            })
+    }
+
+    /// Follow the attached client's zoom, and say so when it cannot have the
+    /// whole terminal.
+    pub fn node_zoom(&mut self, pane_id: Option<PaneId>) -> Result<(), Box<dyn Error>> {
+        let released = std::mem::replace(&mut self.zoom.pane, pane_id);
+        self.settle_zoom(released)
+    }
+
+    /// Re-decide after someone started or stopped looking at the zoomed tab.
+    pub(in crate::tui) fn recheck_zoom(&mut self) -> Result<bool, Box<dyn Error>> {
+        let Some(pane_id) = self.zoom.pane else {
+            return Ok(false);
+        };
+        if self.zoom.alone != self.others_see(pane_id) {
+            return Ok(false);
+        }
+        self.settle_zoom(None)?;
+        Ok(true)
+    }
+
+    fn settle_zoom(&mut self, released: Option<PaneId>) -> Result<(), Box<dyn Error>> {
+        self.zoom.alone = self
+            .zoom
+            .pane
+            .is_some_and(|pane_id| !self.others_see(pane_id));
+        let notice = self.zoom.pane.and_then(|pane_id| self.zoom_notice(pane_id));
+        if let Some(previous) = std::mem::replace(&mut self.zoom.notice, notice.clone())
+            && self.status == previous
+        {
+            self.status.clear();
+        }
+        if let Some(notice) = notice {
+            self.status = notice;
+        }
+        let Some(area) = self.viewport else {
+            return Ok(());
+        };
+        // By tab rather than by what is on screen: leaving a zoomed pane for
+        // another tab is one of the ways a zoom ends.
+        let content = self.tui.layout_geometry(area).content;
+        let mut panes = BTreeMap::new();
+        for pane_id in released.into_iter().chain(self.zoom.pane) {
+            let mut tab_panes = BTreeMap::new();
+            if let Some(tab) = self
+                .tui
+                .snapshot()
+                .tabs
+                .iter()
+                .find(|tab| tab.root.leaf_depth(pane_id).is_some())
+            {
+                allocate_node_with_preview(&tab.root, content, &mut tab_panes, None);
+            }
+            panes.extend(tab_panes.remove_entry(&pane_id));
+        }
+        panes.extend(self.zoomed_rect(area));
+        self.resize_local_panes(panes)
+    }
+
+    fn zoom_notice(&self, pane_id: PaneId) -> Option<String> {
+        let pane = self.tui.snapshot().panes.get(&pane_id)?;
+        if pane.host_peer_id != self.control.peer_id() {
+            return Some(format!(
+                "zoom is a view only: {} sets the size of this pane",
+                sanitize_single_line(&member_label(
+                    &pane.host_peer_id,
+                    &self.tui.snapshot().members
+                ))
+            ));
+        }
+        (!self.zoom.alone)
+            .then(|| String::from("zoom is a view only while someone else is looking at this tab"))
+    }
+
+    fn resize_local_panes(&mut self, panes: BTreeMap<PaneId, Rect>) -> Result<(), Box<dyn Error>> {
         let mut updates = Vec::new();
-        for (pane_id, rect) in geometry.panes {
+        for (pane_id, rect) in panes {
             let Some(pane) = self.local.get_mut(&pane_id) else {
                 continue;
             };

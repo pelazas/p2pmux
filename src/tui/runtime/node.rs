@@ -399,7 +399,9 @@ impl SharedLayoutRuntime {
         if cols == 0 || rows == 0 {
             return Ok(());
         }
-        self.reflow_local_panes(Rect::new(0, 0, cols, rows))
+        let viewport = Rect::new(0, 0, cols, rows);
+        self.viewport = Some(viewport);
+        self.reflow_local_panes(viewport)
     }
 
     pub fn node_focus(&mut self, tab_id: TabId, pane_id: PaneId) -> Result<(), Box<dyn Error>> {

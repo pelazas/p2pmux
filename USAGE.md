@@ -258,9 +258,10 @@ arrow never leaves sideways when there is somewhere it should have gone.
 - `Ctrl+P`, then `e`: rename the focused pane for every admitted member. Enter saves; Esc
   cancels; a blank title restores `Pane #N`.
 - `Ctrl+P`, then `z`: zoom the focused pane to the whole content area, and again to give the
-  siblings their space back. Purely a local view choice: the pane keeps the grid the session gave
-  it, no other member sees anything happen, and its bottom border reads `zoom` so a zoomed pane is
-  never mistaken for a tab with one pane in it. Moving focus stands the zoom down, since looking
+  siblings their space back. A local view choice that no other member sees. The program inside gets
+  the whole area too, when the pane is hosted here and nobody else is looking at that tab; while
+  someone is, it keeps the shared size so their view is not cut off, and the footer says so. The
+  bottom border reads `zoom` so a zoomed pane is never mistaken for a tab with one pane in it. Moving focus stands the zoom down, since looking
   elsewhere and hiding elsewhere cannot both be what you meant. Nothing to zoom on a tab that is
   already one pane, so the key does nothing there.
 - `Ctrl+P`, then `Shift+R`: repaint the whole screen. Nothing else in p2pmux asks for this: the
@@ -357,8 +358,8 @@ that browse session, so output can continue at the live edge without changing wh
 
 A resize, a split or a reconnect ends that browse session because a reflow rewrites the grid the
 frozen window was taken against. It does not touch the pane's history. The next notch of the
-wheel starts a fresh browse session over the rows that were always there. A zoom leaves the browse
-where it is: the pane keeps its grid, so the rows on screen are still the ones being read. Retained
+wheel starts a fresh browse session over the rows that were always there. A zoom that gives the
+program more room does the same, and one that is only a view leaves the browse where it is. Retained
 rows keep the width they were written at, so a pane that got narrower clips them rather than losing them.
 
 Alternate-screen applications have no scrollback to browse at all, and remote-hosted panes return
