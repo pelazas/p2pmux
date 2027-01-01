@@ -8,7 +8,7 @@ use std::{
     os::unix::net::UnixStream,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicI32, Ordering},
         mpsc::{self, RecvTimeoutError, TryRecvError},
     },
     thread,
@@ -426,6 +426,7 @@ pub fn run_on(
     let (wake_tx, wakes) = mpsc::channel();
     let reader_thread = spawn_message_reader(reader, wake_tx.clone());
     let terminal_stop = Arc::new(AtomicBool::new(false));
+    let stop_signals = StopSignals::catch();
     let mut guard = ClientTerminalGuard::enter(&descriptor.name)?;
     keep_attributes_through_no_color();
     let backend = PaneBackend::new(io::stdout());
@@ -502,6 +503,9 @@ pub fn run_on(
     let mut last_size_check: Option<Instant> = None;
 
     'attached: loop {
+        if stop_signals.received().is_some() {
+            break;
+        }
         if detach_requested_at.is_some_and(|sent| sent.elapsed() >= DETACH_ACK_TIMEOUT) {
             break;
         }
@@ -1246,6 +1250,11 @@ pub fn run_on(
     terminal_stop.store(true, Ordering::Release);
     let _ = terminal_thread.join();
     let _ = reader_thread.join();
+    if let Some(signal) = stop_signals.received() {
+        // A hangup means the terminal itself may be gone, so this may fail.
+        let _ = guard.leave();
+        std::process::exit(signal_exit_code(signal));
+    }
     guard.leave()?;
     if let Some(error) = attach_error {
         eprintln!("p2pmux attach error: {error}");
@@ -1833,6 +1842,82 @@ fn client_key_bytes(
     )
 }
 
+/// Whether a client has the terminal, and so has to hand it back before a
+/// signal may end the process.
+static HOLDS_TERMINAL: AtomicBool = AtomicBool::new(false);
+/// The signal asking this client to stop, or zero.
+static STOP_SIGNAL: AtomicI32 = AtomicI32::new(0);
+
+/// What a shell reports for a process that `signal` ended.
+fn signal_exit_code(signal: i32) -> i32 {
+    128 + signal
+}
+
+/// Holds SIGTERM, SIGINT and SIGHUP off while the terminal is in raw mode.
+///
+/// Their default is to end the process on the spot, which left the shell that
+/// started p2pmux in raw mode behind a stale frame. The attached loop sees the
+/// signal here instead, ends the session the way it would have ended, and puts
+/// the terminal back on its way out.
+struct StopSignals;
+
+impl StopSignals {
+    fn catch() -> Self {
+        static WATCHER: std::sync::Once = std::sync::Once::new();
+        WATCHER.call_once(|| {
+            thread::spawn(watch_stop_signals);
+        });
+        STOP_SIGNAL.store(0, Ordering::Release);
+        HOLDS_TERMINAL.store(true, Ordering::Release);
+        Self
+    }
+
+    fn received(&self) -> Option<i32> {
+        Some(STOP_SIGNAL.load(Ordering::Acquire)).filter(|signal| *signal != 0)
+    }
+}
+
+impl Drop for StopSignals {
+    fn drop(&mut self) {
+        HOLDS_TERMINAL.store(false, Ordering::Release);
+    }
+}
+
+/// Runs for the rest of the process, since a signal once caught stays caught.
+///
+/// With no terminal to hand back, or when a second signal says the first was
+/// not enough, it ends the process itself.
+fn watch_stop_signals() {
+    use tokio::signal::unix::{SignalKind, signal};
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return;
+    };
+    runtime.block_on(async {
+        let (Ok(mut terminate), Ok(mut interrupt), Ok(mut hangup)) = (
+            signal(SignalKind::terminate()),
+            signal(SignalKind::interrupt()),
+            signal(SignalKind::hangup()),
+        ) else {
+            return;
+        };
+        loop {
+            let kind = tokio::select! {
+                _ = terminate.recv() => SignalKind::terminate(),
+                _ = interrupt.recv() => SignalKind::interrupt(),
+                _ = hangup.recv() => SignalKind::hangup(),
+            };
+            let signal = kind.as_raw_value();
+            let repeated = STOP_SIGNAL.swap(signal, Ordering::AcqRel) != 0;
+            if repeated || !HOLDS_TERMINAL.load(Ordering::Acquire) {
+                std::process::exit(signal_exit_code(signal));
+            }
+        }
+    });
+}
+
 struct ClientTerminalGuard {
     stdout: io::Stdout,
     raw: bool,
@@ -1869,33 +1954,32 @@ impl ClientTerminalGuard {
         guard.keyboard_enhancement = true;
         Ok(guard)
     }
+    /// Put every mode back, trying each even when an earlier one failed.
     fn leave(&mut self) -> io::Result<()> {
-        if self.focus_events {
-            execute!(self.stdout, crossterm::event::DisableFocusChange)?;
-            self.focus_events = false;
+        let mut result = Ok(());
+        if std::mem::take(&mut self.focus_events) {
+            result = result.and(execute!(self.stdout, crossterm::event::DisableFocusChange));
         }
-        if self.mouse {
-            execute!(self.stdout, DisableMouseCapture)?;
-            self.mouse = false;
+        if std::mem::take(&mut self.mouse) {
+            result = result.and(execute!(self.stdout, DisableMouseCapture));
         }
-        if self.paste {
-            execute!(self.stdout, DisableBracketedPaste)?;
-            self.paste = false;
+        if std::mem::take(&mut self.paste) {
+            result = result.and(execute!(self.stdout, DisableBracketedPaste));
         }
-        if self.alternate {
-            execute!(self.stdout, LeaveAlternateScreen)?;
-            self.alternate = false;
+        if std::mem::take(&mut self.alternate) {
+            result = result.and(execute!(
+                self.stdout,
+                crossterm::cursor::Show,
+                LeaveAlternateScreen
+            ));
         }
-        if self.keyboard_enhancement {
-            execute!(self.stdout, PopKeyboardEnhancementFlags)?;
-            self.stdout.flush()?;
-            self.keyboard_enhancement = false;
+        if std::mem::take(&mut self.keyboard_enhancement) {
+            result = result.and(execute!(self.stdout, PopKeyboardEnhancementFlags));
         }
-        if self.raw {
-            terminal::disable_raw_mode()?;
-            self.raw = false;
+        if std::mem::take(&mut self.raw) {
+            result = result.and(terminal::disable_raw_mode());
         }
-        Ok(())
+        result
     }
 
     fn set_focus_events(&mut self, enabled: bool) -> io::Result<()> {
