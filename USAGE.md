@@ -13,7 +13,7 @@ second window on the same machine gets its own terminal instead of an error. The
 are for naming a specific session out loud.
 
 `p2pmux attach` returns to a session already running here, with a name or with none at
-all for the one started most recently.
+all for the one started most recently that is not already open in another terminal.
 
 `create` starts a session-scoped background node, then attaches the local TUI client. `join` does
 the same unless its ticket names a live member this machine already has, in which case it attaches
