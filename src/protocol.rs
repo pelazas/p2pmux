@@ -831,9 +831,9 @@ pub enum LayoutRejectReason {
     TargetRefused = 13,
     /// A new tab would pass the tab limit.
     ///
-    /// Distinct from `Limit`, which also covers panes, split depth and members.
-    /// A `ctl spawn` that opened one tab per command hits this one, and the
-    /// sentence has to say which limit and what to close.
+    /// Accepted, never sent. A reason a peer does not know ends its connection,
+    /// and no release up to 0.1.17 knows this one; `Limit` goes out instead and
+    /// the peer that asked works out which limit it met.
     TabLimit = 14,
 }
 

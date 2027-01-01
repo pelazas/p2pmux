@@ -7,7 +7,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
 
 use crate::{
-    layout::{Axis, NewPanePosition},
+    layout::{Axis, MAX_SPLIT_DEPTH, NewPanePosition, PaneId},
     tui::{
         ChordMode, HOME_TOGGLE_WINDOW, KeyHandling, ModalState, MultiPaneTui, QuitAction,
         RenameTarget, UiIntent,
@@ -263,12 +263,10 @@ impl MultiPaneTui {
                 None
             }
             KeyCode::Char('n') if key.modifiers.is_empty() => {
-                let rect = self
-                    .layout_geometry(area)
-                    .panes
-                    .get(&self.focused_pane)
-                    .copied()?;
+                let target = self.pane_to_split(area);
+                let rect = self.layout_geometry(area).panes.get(&target).copied()?;
                 self.create_pane(
+                    target,
                     if rect.width > rect.height {
                         Axis::LeftRight
                     } else {
@@ -278,18 +276,30 @@ impl MultiPaneTui {
                     area,
                 )
             }
-            KeyCode::Char('r') if key.modifiers.is_empty() => {
-                self.create_pane(Axis::LeftRight, NewPanePosition::Second, area)
-            }
-            KeyCode::Char('l') if key.modifiers.is_empty() => {
-                self.create_pane(Axis::LeftRight, NewPanePosition::First, area)
-            }
-            KeyCode::Char('d') if key.modifiers.is_empty() => {
-                self.create_pane(Axis::TopBottom, NewPanePosition::Second, area)
-            }
-            KeyCode::Char('u') if key.modifiers.is_empty() => {
-                self.create_pane(Axis::TopBottom, NewPanePosition::First, area)
-            }
+            KeyCode::Char('r') if key.modifiers.is_empty() => self.create_pane(
+                self.focused_pane,
+                Axis::LeftRight,
+                NewPanePosition::Second,
+                area,
+            ),
+            KeyCode::Char('l') if key.modifiers.is_empty() => self.create_pane(
+                self.focused_pane,
+                Axis::LeftRight,
+                NewPanePosition::First,
+                area,
+            ),
+            KeyCode::Char('d') if key.modifiers.is_empty() => self.create_pane(
+                self.focused_pane,
+                Axis::TopBottom,
+                NewPanePosition::Second,
+                area,
+            ),
+            KeyCode::Char('u') if key.modifiers.is_empty() => self.create_pane(
+                self.focused_pane,
+                Axis::TopBottom,
+                NewPanePosition::First,
+                area,
+            ),
             // `z`, the letter tmux taught a decade of users. Local to this
             // client, so it never reaches the layout and no peer sees it.
             KeyCode::Char('z') if key.modifiers.is_empty() => {
@@ -329,8 +339,43 @@ impl MultiPaneTui {
         }
     }
 
+    /// The pane `n` splits: the focused one while it can still be split.
+    ///
+    /// Each split nests one deeper and focus follows the new pane, so pressing
+    /// `n` again and again met the depth limit at five panes of the eight a tab
+    /// holds. The largest pane with room for a split takes over from there.
+    fn pane_to_split(&self, area: Rect) -> PaneId {
+        let Some(tab) = self
+            .snapshot
+            .tabs
+            .iter()
+            .find(|tab| tab.root.leaf_depth(self.focused_pane).is_some())
+        else {
+            return self.focused_pane;
+        };
+        let can_split = |pane_id: PaneId| {
+            tab.root
+                .leaf_depth(pane_id)
+                .is_some_and(|depth| depth < MAX_SPLIT_DEPTH)
+        };
+        if can_split(self.focused_pane) {
+            return self.focused_pane;
+        }
+        let rects = self.layout_geometry(area).panes;
+        visible_leaf_panes(&tab.root)
+            .into_iter()
+            .filter(|pane_id| can_split(*pane_id))
+            .max_by_key(|pane_id| {
+                rects
+                    .get(pane_id)
+                    .map_or(0, |rect| u32::from(rect.width) * u32::from(rect.height))
+            })
+            .unwrap_or(self.focused_pane)
+    }
+
     pub(in crate::tui) fn create_pane(
         &self,
+        target_pane_id: PaneId,
         axis: Axis,
         position: NewPanePosition,
         area: Rect,
@@ -340,11 +385,11 @@ impl MultiPaneTui {
         let rect = self
             .layout_geometry(area)
             .panes
-            .get(&self.focused_pane)
+            .get(&target_pane_id)
             .copied()?;
         let (grid_rows, grid_cols) = grid_for_pane(rect);
         Some(UiIntent::CreatePane {
-            target_pane_id: self.focused_pane,
+            target_pane_id,
             axis,
             position,
             grid_rows,
@@ -469,6 +514,68 @@ mod tests {
     };
 
     use super::CHORD_IDLE_TIMEOUT;
+
+    fn split_leaf(node: Node, target: u64, axis: Axis, new: u64) -> Node {
+        match node {
+            Node::Leaf { pane_id } if pane_id == target => Node::Split {
+                axis,
+                first_share_bps: 5_000,
+                first: Box::new(Node::Leaf { pane_id }),
+                second: Box::new(Node::Leaf { pane_id: new }),
+            },
+            Node::Split {
+                axis: own,
+                first_share_bps,
+                first,
+                second,
+            } => Node::Split {
+                axis: own,
+                first_share_bps,
+                first: Box::new(split_leaf(*first, target, axis, new)),
+                second: Box::new(split_leaf(*second, target, axis, new)),
+            },
+            leaf => leaf,
+        }
+    }
+
+    /// Issue #170: the same key pressed again and again stopped at five panes.
+    #[test]
+    fn pressing_split_repeatedly_fills_a_tab() {
+        let area = Rect::new(0, 0, 200, 60);
+        let mut snapshot = split_layout();
+        snapshot.tabs.truncate(1);
+        snapshot.tabs[0].root = Node::Leaf { pane_id: 1 };
+        snapshot.panes.retain(|pane_id, _| *pane_id == 1);
+        let mut focused = 1;
+        for new in 101..108 {
+            let mut tui = MultiPaneTui::new(snapshot.clone()).expect("valid layout");
+            tui.set_focus(snapshot.tabs[0].tab_id, focused)
+                .expect("focus");
+            let Some(UiIntent::CreatePane {
+                target_pane_id,
+                axis,
+                ..
+            }) = tui.handle_pane_chord(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE), area)
+            else {
+                panic!("a split");
+            };
+            let root = snapshot.tabs[0].root.clone();
+            assert!(
+                root.leaf_depth(target_pane_id).expect("a pane here")
+                    < crate::layout::MAX_SPLIT_DEPTH,
+                "pane {new} would be refused"
+            );
+            snapshot.tabs[0].root = split_leaf(root, target_pane_id, axis, new);
+            let mut pane = snapshot.panes[&1].clone();
+            pane.pane_id = new;
+            snapshot.panes.insert(new, pane);
+            focused = new;
+        }
+        assert_eq!(
+            crate::tui::geometry::visible_leaf_panes(&snapshot.tabs[0].root).len(),
+            crate::layout::MAX_PANES_PER_TAB
+        );
+    }
 
     /// Issue #120: the way out of a screen ratatui has stopped repainting.
     ///

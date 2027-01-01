@@ -1604,8 +1604,10 @@ fn reject_reason(error: &LayoutError) -> LayoutRejectReason {
         }
         LayoutError::NotPaneHost { .. } | LayoutError::NotMember => LayoutRejectReason::NotHost,
         LayoutError::NotTabHost { .. } => LayoutRejectReason::MixedTab,
-        LayoutError::TabLimit => LayoutRejectReason::TabLimit,
-        LayoutError::MemberLimit
+        // Not a reason each: one an older peer does not know would end its
+        // connection. The peer that asked can tell which of these it was.
+        LayoutError::TabLimit
+        | LayoutError::MemberLimit
         | LayoutError::PaneLimit
         | LayoutError::SplitDepthLimit
         | LayoutError::IdExhausted => LayoutRejectReason::Limit,
