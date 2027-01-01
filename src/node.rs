@@ -1290,10 +1290,7 @@ fn run_socket_loop(
             }
             did_work |= changed;
             if !detached && !client.close_after_ack && !client.shutdown_after_ack {
-                let invite = (
-                    node.runtime.share_ticket().map(str::to_owned),
-                    node.runtime.share_code().map(str::to_owned),
-                );
+                let invite = published_invite(node);
                 if client.publish.invite.as_ref() != Some(&invite) {
                     full_snapshot = true;
                 }
@@ -1937,6 +1934,17 @@ fn push_outbound(state: &mut OutboundState, message: NodeMessage, control: bool)
     state.messages.push_back(message);
     QueueResult::Queued
 }
+/// The ticket, the short code, and whether that code is still on its way.
+type PublishedInvite = (Option<String>, Option<String>, bool);
+
+fn published_invite(node: &SharedLayoutNode) -> PublishedInvite {
+    (
+        node.runtime.share_ticket().map(str::to_owned),
+        node.runtime.share_code().map(str::to_owned),
+        node.runtime.share_code_pending(),
+    )
+}
+
 fn write_snapshot(
     stream: &mut UnixStream,
     descriptor: &SessionDescriptor,
@@ -1962,10 +1970,7 @@ fn write_snapshot(
     update_screen_sequences(&mut publish.screen_sequences, &screens);
     publish.last_screen_publish = Some(Instant::now());
     publish.force_screens = false;
-    publish.invite = Some((
-        node.runtime.share_ticket().map(str::to_owned),
-        node.runtime.share_code().map(str::to_owned),
-    ));
+    publish.invite = Some(published_invite(node));
     if crate::perf::enabled()
         && [drain_elapsed, json_serialize, json_write]
             .into_iter()
@@ -2058,6 +2063,7 @@ fn snapshot_message(
         pane_id,
         ticket: node.runtime.share_ticket().map(str::to_owned),
         code: node.runtime.share_code().map(str::to_owned),
+        code_pending: node.runtime.share_code_pending(),
     };
     Ok((message, layout, leases, rosters, screens, updates))
 }
@@ -2080,10 +2086,7 @@ fn queue_snapshot(
             update_screen_sequences(&mut publish.screen_sequences, &screens);
             publish.last_screen_publish = Some(Instant::now());
             publish.force_screens = false;
-            publish.invite = Some((
-                node.runtime.share_ticket().map(str::to_owned),
-                node.runtime.share_code().map(str::to_owned),
-            ));
+            publish.invite = Some(published_invite(node));
         }
         QueueResult::Dropped | QueueResult::CoalesceScreens => {
             publish.reset_for_snapshot();
@@ -2123,7 +2126,7 @@ struct AttachmentPublishState {
     /// usually has a ticket and no code. Incremental updates never carried the
     /// pair, and Ctrl+S kept saying the rendezvous was down after it had already
     /// accepted the record.
-    invite: Option<(Option<String>, Option<String>)>,
+    invite: Option<PublishedInvite>,
 }
 
 impl AttachmentPublishState {
@@ -3517,6 +3520,7 @@ mod tests {
                 pane_id: 1,
                 ticket: None,
                 code: None,
+                code_pending: false,
             },
         )
         .unwrap();

@@ -304,6 +304,8 @@ pub enum ShareCopy {
 pub struct ShareView<'a> {
     pub code: Option<&'a str>,
     pub ticket: Option<&'a str>,
+    /// A code is being published and has neither arrived nor failed yet.
+    pub code_pending: bool,
     /// The result of the last copy, shown in the modal rather than the footer.
     pub notice: Option<&'a str>,
 }
@@ -315,6 +317,8 @@ pub struct ShareView<'a> {
 pub(in crate::tui) struct Invite {
     pub ticket: Option<String>,
     pub code: Option<String>,
+    /// See [`ShareView::code_pending`].
+    pub code_pending: bool,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]

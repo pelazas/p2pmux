@@ -49,7 +49,11 @@ pub(crate) fn share_copy_result(
     request: ShareCopy,
     ticket: Option<&str>,
     code: Option<&str>,
+    code_pending: bool,
 ) -> String {
+    if code_pending && code.is_none() && !matches!(request, ShareCopy::Ticket) {
+        return String::from("the short code is not ready yet; try again in a moment");
+    }
     let (what, text) = match request {
         ShareCopy::Code => match code {
             Some(code) => ("join command", Some(code)),
@@ -81,13 +85,24 @@ mod tests {
     #[test]
     fn a_code_copy_with_no_code_falls_back_to_the_ticket() {
         assert_eq!(
-            share_copy_result(ShareCopy::Code, Some("p2pmux-v3:T"), None),
-            share_copy_result(ShareCopy::Ticket, Some("p2pmux-v3:T"), None),
+            share_copy_result(ShareCopy::Code, Some("p2pmux-v3:T"), None, false),
+            share_copy_result(ShareCopy::Ticket, Some("p2pmux-v3:T"), None, false),
         );
         assert_eq!(
-            share_copy_result(ShareCopy::Code, None, None),
+            share_copy_result(ShareCopy::Code, None, None, false),
             "no ticket command to copy"
         );
+    }
+
+    /// The fallback is for a service that is down. One that has not answered yet is no reason
+    /// to hand out the invite that never expires.
+    #[test]
+    fn a_code_still_on_its_way_is_not_replaced_by_the_ticket() {
+        for request in [ShareCopy::Code, ShareCopy::Pair] {
+            assert!(
+                share_copy_result(request, Some("p2pmux-v3:T"), None, true).contains("not ready")
+            );
+        }
     }
 
     /// Pairing and joining resolve the same code, so the only thing that says
@@ -96,13 +111,13 @@ mod tests {
     fn a_pair_copy_is_the_pair_line_and_falls_back_to_the_ticket_too() {
         assert_eq!(pair_command("4KP7Q-M2XRW"), "p2pmux pair 4KP7Q-M2XRW");
         assert_eq!(
-            share_copy_result(ShareCopy::Pair, None, None),
+            share_copy_result(ShareCopy::Pair, None, None, false),
             "no pair command to copy"
         );
         // A rendezvous outage costs the short code, never the invite, so the
         // panel still has a line to hand over.
         assert_ne!(
-            share_copy_result(ShareCopy::Pair, Some("p2pmux-v3:T"), None),
+            share_copy_result(ShareCopy::Pair, Some("p2pmux-v3:T"), None, false),
             "no pair command to copy"
         );
     }

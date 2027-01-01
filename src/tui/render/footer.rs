@@ -262,6 +262,15 @@ const SHARE_HELP_TERSE: &[FooterSegment] = &[
     FooterSegment::Text("> CLOSE"),
 ];
 
+/// While the code is on its way there is nothing for `Enter` to copy.
+const SHARE_HELP_CODE_PENDING: &[FooterSegment] = &[
+    FooterSegment::Text("<"),
+    FooterSegment::Key("t"),
+    FooterSegment::Text("> TICKET, WORKS OFFLINE   <"),
+    FooterSegment::Key("Esc"),
+    FooterSegment::Text("> CLOSE"),
+];
+
 /// The widest of these that the panel can hold.
 ///
 /// A modal's help line is the only thing on screen that says how to leave it,
@@ -272,9 +281,11 @@ const SHARE_HELP_TERSE: &[FooterSegment] = &[
 pub(in crate::tui) fn share_help(
     has_ticket: bool,
     has_code: bool,
+    code_pending: bool,
     width: u16,
 ) -> &'static [FooterSegment] {
     let tiers: &[&[FooterSegment]] = match (has_ticket, has_code) {
+        (true, false) if code_pending => &[SHARE_HELP_CODE_PENDING, SHARE_HELP_GUEST],
         (true, true) => &[
             SHARE_HELP,
             SHARE_HELP_TERSE,
@@ -865,7 +876,7 @@ mod tests {
     #[test]
     fn the_share_panel_never_drops_the_way_out() {
         for width in [12u16, 20, 26, 30, 40, 44, 54, 80] {
-            let chosen = share_help(true, true, width);
+            let chosen = share_help(true, true, false, width);
             assert!(
                 chosen
                     .iter()
@@ -891,7 +902,7 @@ mod tests {
         }
 
         // Room for everything means everything is said.
-        let roomy = share_help(true, true, 80);
+        let roomy = share_help(true, true, false, 80);
         assert!(
             roomy.iter().any(|segment| matches!(
                 segment,

@@ -155,6 +155,9 @@ pub enum NodeMessage {
         /// `None` on a member, and also on a coordinator that could not reach the service.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         code: Option<String>,
+        /// The code is still being published, so its absence says nothing about the service.
+        #[serde(default)]
+        code_pending: bool,
     },
     Screens {
         screens: Vec<PaneScreenSnapshot>,
@@ -525,6 +528,7 @@ mod tests {
             tab_id: 1,
             pane_id: 1,
             code: ticket.as_ref().map(|_| "4KP7Q-M2XRW".to_owned()),
+            code_pending: false,
             ticket,
         };
 

@@ -921,6 +921,7 @@ mod tests {
                     ShareView {
                         code: Some("TESTCODE"),
                         ticket: Some("p2pmux-v1:TICKET"),
+                        code_pending: false,
                         notice: None,
                     },
                     None,
