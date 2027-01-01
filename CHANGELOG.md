@@ -4,26 +4,31 @@ Newest first. Versions are the tags on [Releases](https://github.com/pelazas/p2p
 
 ## Compatibility
 
-**v0.1.8 through v0.1.17 share sessions.** The wire protocol has not moved since v0.1.8, so a peer
-on any of the ten can join the others. v0.1.7 and older cannot join any of them: that pin moved in
+**v0.1.8 through v0.1.18 share sessions.** The wire protocol has not moved since v0.1.8, so a peer
+on any of the eleven can join the others. v0.1.7 and older cannot join any of them: that pin moved in
 v0.1.8 — a machine now tells the session it has joined a fleet, and a joining machine can present an
 enrolment token — and a peer on the wrong side of it is refused rather than half-joining. From
 v0.1.10 that refusal says so in as many words, naming both protocol numbers and which machine is the
 old one; older peers still report it as a host they could not reach.
 
-## Unreleased
+## v0.1.18 — 2027-01-01
 
-Fixes from the daily runs. No protocol change.
+Mostly fixes: sessions end and resume cleanly, full-screen programs behave, and an idle session
+costs far less. No protocol change: the wire pin stays 12, so v0.1.8 through v0.1.18 share sessions.
 
 **Sessions**
 
 - A coordinator that ends its session on purpose says so. Guests are told who ended it, or take
-  over at once if they host panes, instead of counting down to a takeover (#178).
+  over at once if they host panes, instead of counting down to a takeover (#178). Both sides need
+  v0.1.18; with an older peer the countdown stays.
 - A locked session lets a member back in after its p2pmux restarts (#175).
 - `p2pmux attach` with no name picks the newest session nobody is attached to (#177).
 - `p2pmux create` refuses a name that is already running (#150).
 - A node waits for a client that is slow to say hello, so p2pmux starts on a heavily loaded machine.
 - A terminal too small for the layout no longer ends the node and everything in it (#161).
+- Closing the last exited pane ends the session.
+- Renaming a session reaches everyone in it, so the tab bar and `p2pmux attach` agree.
+- An idle session uses much less CPU and network, and keys typed before the first frame arrive.
 
 **Panes**
 
@@ -33,6 +38,12 @@ Fixes from the daily runs. No protocol change.
 - Typing into a pane somebody else holds says who has it (#164).
 - Esc straight after a split closes the mode instead of reaching the new shell (#162).
 - Reaching the pane, depth or tab limit says which limit and what to do (#170).
+- Home, End, the function keys and modified keys reach the program in the pane.
+- The wheel scrolls `less`, `man` and other full-screen programs.
+- Programs get focus events and bracketed paste when they ask, and the cursor keeps the shape they
+  set.
+- Styled underlines and other uncommon text styles are drawn, and survive a resize.
+- A new tab starts in the focused pane's directory, as a split does.
 
 **Everything else**
 
@@ -42,7 +53,13 @@ Fixes from the daily runs. No protocol change.
   (#148, #157).
 - The tab bar stops counting links to members who detached (#165).
 - The inbox lists an agent once when two windows on the same machine share its session.
-- A long `p2pmux ctl send` no longer loses a message that arrives in two parts.
+- Cursor agents, and agents started from a shell, are noticed again.
+- `p2pmux ctl send` takes named keys and escapes, and reads text from stdin or a file. A long one no
+  longer loses a message that arrives in two parts.
+- An invalid theme color no longer stops every command from starting.
+- Commands that need a terminal say so when there is none, and piping output into `head` no longer
+  panics.
+- Shell completions offer session and machine names, and `install.sh` installs `man p2pmux`.
 
 ## v0.1.17 — 2026-09-18
 
