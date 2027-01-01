@@ -5,7 +5,7 @@ use std::{
     error::Error,
     fmt,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use iroh::{
@@ -31,8 +31,14 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// what lets it live in a plain spawned task.
 const PATH_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Reported RTTs are rounded up to this many milliseconds. See `sample_path`.
+/// Reported RTTs are rounded up to this many milliseconds. See `steady_rtt`.
 const RTT_ROUNDING_MS: u64 = 5;
+
+/// How long a peer may send nothing before the link stops being reported as good.
+///
+/// Each end sends a keepalive every five seconds and acknowledges the other's, so a healthy
+/// link that is otherwise idle still delivers something well inside this.
+pub const SILENT_AFTER: Duration = Duration::from_secs(8);
 
 /// Which kind of network path a peer's traffic is actually taking right now.
 ///
@@ -74,6 +80,10 @@ pub struct PeerPath {
     pub kind: PathKind,
     /// Round-trip estimate for the selected path, absent until QUIC has measured one.
     pub rtt_ms: Option<u64>,
+    /// Seconds since anything arrived from this peer, once that is long enough to doubt the
+    /// link. The round trip above is then a memory, not a measurement.
+    #[serde(default)]
+    pub silent_secs: Option<u64>,
 }
 
 impl PeerPath {
@@ -82,7 +92,13 @@ impl PeerPath {
     /// A measured but sub-millisecond path reports `<1ms` rather than `0ms`: a loopback or
     /// same-LAN link really is that fast, and printing `0ms` reads as a broken measurement
     /// instead of a very good one.
+    ///
+    /// A peer that stopped answering reports only that: issue #154, `direct <1ms` stayed up
+    /// for thirty seconds over a path that carried nothing.
     pub fn summary(&self) -> String {
+        if let Some(silent) = self.silent_secs {
+            return format!("no reply {silent}s");
+        }
         match self.rtt_ms {
             Some(0) => format!("{} <1ms", self.kind),
             Some(rtt) => format!("{} {rtt}ms", self.kind),
@@ -95,10 +111,11 @@ impl PeerPath {
 ///
 /// Reports the *worst* path rather than an average: one peer stuck on a relay is the
 /// thing worth seeing, and averaging would hide it behind everybody else's direct links.
-/// A relayed path is always worse than a direct one; among equals, higher RTT wins.
+/// A peer that stopped answering is worst, then a relayed path; among equals, higher RTT wins.
 pub fn link_summary(paths: &[PeerPath]) -> Option<String> {
     let worst = paths.iter().max_by_key(|path| {
         (
+            path.silent_secs,
             u8::from(path.kind == PathKind::Relayed),
             path.rtt_ms.unwrap_or(0),
         )
@@ -113,36 +130,69 @@ pub fn link_summary(paths: &[PeerPath]) -> Option<String> {
 /// absent until QUIC has measured one.
 type PathSample = (PathKind, Option<u64>);
 
+/// The remote peer, and which of the connections to it this is.
+type ConnectionKey = ([u8; 32], usize);
+
+/// What is known about one connection: its last good sample, and when anything last arrived.
+#[derive(Clone, Copy)]
+struct Observed {
+    sample: PathSample,
+    heard: Instant,
+}
+
 /// Live per-peer path state, shared between the observer tasks and whoever renders it.
+///
+/// Kept per connection, because a peer has several -- one for control and one per pane -- and
+/// one of them ending says nothing about the rest.
 #[derive(Clone, Default)]
 pub struct PathRegistry {
-    entries: Arc<Mutex<BTreeMap<[u8; 32], PathSample>>>,
+    entries: Arc<Mutex<BTreeMap<ConnectionKey, Observed>>>,
 }
 
 impl PathRegistry {
-    fn record(&self, peer: [u8; 32], sample: PathSample) {
+    fn record(&self, connection: ConnectionKey, observed: Observed) {
         if let Ok(mut entries) = self.entries.lock() {
-            entries.insert(peer, sample);
+            entries.insert(connection, observed);
         }
     }
 
-    fn forget(&self, peer: &[u8; 32]) {
+    fn forget(&self, connection: &ConnectionKey) {
         if let Ok(mut entries) = self.entries.lock() {
-            entries.remove(peer);
+            entries.remove(connection);
         }
     }
 
     /// Every peer with a live connection, ordered by peer id so the display is stable.
     pub fn snapshot(&self) -> Vec<PeerPath> {
+        self.snapshot_at(Instant::now())
+    }
+
+    fn snapshot_at(&self, now: Instant) -> Vec<PeerPath> {
         let Ok(entries) = self.entries.lock() else {
             return Vec::new();
         };
-        entries
-            .iter()
-            .map(|(peer_id, (kind, rtt_ms))| PeerPath {
-                peer_id: peer_id.to_vec(),
-                kind: *kind,
-                rtt_ms: *rtt_ms,
+        // The connection heard from last speaks for the peer.
+        let mut peers = BTreeMap::<[u8; 32], Observed>::new();
+        for ((peer, _), observed) in entries.iter() {
+            peers
+                .entry(*peer)
+                .and_modify(|latest| {
+                    if observed.heard > latest.heard {
+                        *latest = *observed;
+                    }
+                })
+                .or_insert(*observed);
+        }
+        peers
+            .into_iter()
+            .map(|(peer_id, observed)| {
+                let silent = now.saturating_duration_since(observed.heard);
+                PeerPath {
+                    peer_id: peer_id.to_vec(),
+                    kind: observed.sample.0,
+                    rtt_ms: observed.sample.1,
+                    silent_secs: (silent >= SILENT_AFTER).then_some(silent.as_secs()),
+                }
             })
             .collect()
     }
@@ -159,16 +209,26 @@ fn sample_path(connection: &Connection) -> Option<PathSample> {
     };
     // A zero RTT means QUIC has not measured one yet; reporting it as `0ms` would read
     // as a suspiciously perfect link rather than as missing data.
-    //
-    // Rounded to 5ms because this value is republished to the client whenever it changes:
-    // raw millisecond jitter would push an IPC message every sample for a number nobody
-    // reads that precisely.
     let rtt = selected.rtt();
-    let rtt_ms = (!rtt.is_zero()).then(|| {
-        let millis = rtt.as_millis().min(u128::from(u64::MAX)) as u64;
-        millis.div_ceil(RTT_ROUNDING_MS) * RTT_ROUNDING_MS
-    });
+    let rtt_ms = (!rtt.is_zero()).then(|| rtt.as_millis().min(u128::from(u64::MAX)) as u64);
     Some((kind, rtt_ms))
+}
+
+/// The round trip to report, given the one reported last.
+///
+/// Rounded to 5ms because this value is republished to the client whenever it changes: raw
+/// millisecond jitter would push an IPC message every sample for a number nobody reads that
+/// precisely. And held while the measurement stays near it, or a link sitting on a rounding
+/// boundary -- every loopback one, between `<1ms` and `5ms` -- repaints the tab bar forever.
+fn steady_rtt(millis: u64, shown: Option<u64>) -> u64 {
+    const SLACK_MS: u64 = 2;
+    if let Some(shown) = shown
+        && millis <= shown + SLACK_MS
+        && millis + RTT_ROUNDING_MS + SLACK_MS > shown
+    {
+        return shown;
+    }
+    millis.div_ceil(RTT_ROUNDING_MS) * RTT_ROUNDING_MS
 }
 
 #[derive(Clone)]
@@ -273,20 +333,36 @@ impl Transport {
     /// The observer stops and forgets the peer when the connection closes, so a stale
     /// `direct 20ms` can never outlive the link it described.
     pub fn observe(&self, connection: &Connection) {
-        let peer = *connection.remote_id().as_bytes();
+        let key = (*connection.remote_id().as_bytes(), connection.stable_id());
         let registry = self.paths.clone();
         let connection = connection.clone();
         tokio::spawn(async move {
+            let mut received = 0;
+            let mut heard = Instant::now();
+            let mut shown: Option<PathSample> = None;
             loop {
-                if let Some(sample) = sample_path(&connection) {
-                    registry.record(peer, sample);
+                let arrived = connection.stats().udp_rx.datagrams;
+                if arrived != received {
+                    received = arrived;
+                    heard = Instant::now();
+                }
+                // A dead path is dropped before its connection is, and then there is nothing
+                // to sample. The entry stays and goes silent rather than keeping a good face.
+                if let Some((kind, rtt)) = sample_path(&connection) {
+                    let before = shown
+                        .filter(|shown| shown.0 == kind)
+                        .and_then(|shown| shown.1);
+                    shown = Some((kind, rtt.map(|millis| steady_rtt(millis, before))));
+                }
+                if let Some(sample) = shown {
+                    registry.record(key, Observed { sample, heard });
                 }
                 tokio::select! {
                     _ = tokio::time::sleep(PATH_SAMPLE_INTERVAL) => {}
                     _ = connection.closed() => break,
                 }
             }
-            registry.forget(&peer);
+            registry.forget(&key);
         });
     }
 
@@ -526,4 +602,69 @@ fn stream_length_prefix(pending: &[u8]) -> Result<Option<(usize, usize)>, Transp
     Err(TransportError::Protocol(
         ProtocolError::MalformedLengthPrefix,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn heard_at(heard: Instant) -> Observed {
+        Observed {
+            sample: (PathKind::Direct, Some(0)),
+            heard,
+        }
+    }
+
+    /// Issue #154: the badge said `direct <1ms` for half a minute after the path died.
+    #[test]
+    fn a_peer_that_stopped_answering_is_not_reported_as_a_good_link() {
+        let registry = PathRegistry::default();
+        let start = Instant::now();
+        registry.record(([1; 32], 1), heard_at(start));
+        let label = |after| link_summary(&registry.snapshot_at(start + after)).unwrap();
+
+        assert_eq!(label(Duration::from_secs(5)), "direct <1ms");
+        assert_eq!(label(Duration::from_secs(12)), "no reply 12s");
+
+        // A second connection to the same peer that still delivers speaks for it, and ending
+        // the quiet one does not take the peer off the bar.
+        registry.record(([1; 32], 2), heard_at(start + Duration::from_secs(11)));
+        assert_eq!(label(Duration::from_secs(12)), "direct <1ms");
+        registry.forget(&([1; 32], 1));
+        assert_eq!(label(Duration::from_secs(12)), "direct <1ms");
+        registry.forget(&([1; 32], 2));
+        assert!(registry.snapshot().is_empty());
+    }
+
+    #[test]
+    fn a_silent_peer_outranks_a_slow_one() {
+        let path = |kind, rtt, silent_secs| PeerPath {
+            peer_id: Vec::new(),
+            kind,
+            rtt_ms: Some(rtt),
+            silent_secs,
+        };
+        assert_eq!(
+            link_summary(&[
+                path(PathKind::Relayed, 300, None),
+                path(PathKind::Direct, 5, Some(9)),
+            ])
+            .as_deref(),
+            Some("no reply 9s ×2")
+        );
+    }
+
+    #[test]
+    fn a_round_trip_on_a_rounding_boundary_does_not_flicker() {
+        let mut shown = None;
+        let labels = [0, 1, 0, 2, 1, 0].map(|millis| {
+            shown = Some(steady_rtt(millis, shown));
+            shown.unwrap()
+        });
+        assert_eq!(labels, [0; 6]);
+        assert_eq!(steady_rtt(7, Some(5)), 5);
+        assert_eq!(steady_rtt(34, Some(5)), 35);
+        assert_eq!(steady_rtt(2, Some(35)), 5);
+        assert_eq!(steady_rtt(31, None), 35);
+    }
 }

@@ -76,16 +76,19 @@ fn link_summary_reports_the_worst_path_not_an_average() {
             peer_id: vec![1; 32],
             kind: PathKind::Direct,
             rtt_ms: Some(10),
+            silent_secs: None,
         },
         PeerPath {
             peer_id: vec![2; 32],
             kind: PathKind::Relayed,
             rtt_ms: Some(120),
+            silent_secs: None,
         },
         PeerPath {
             peer_id: vec![3; 32],
             kind: PathKind::Direct,
             rtt_ms: Some(400),
+            silent_secs: None,
         },
     ];
     assert_eq!(link_summary(&paths).as_deref(), Some("relayed 120ms ×3"));
@@ -97,6 +100,7 @@ fn link_summary_omits_the_count_for_a_single_peer() {
         peer_id: vec![7; 32],
         kind: PathKind::Direct,
         rtt_ms: Some(35),
+        silent_secs: None,
     }];
     assert_eq!(link_summary(&paths).as_deref(), Some("direct 35ms"));
 }
@@ -113,6 +117,7 @@ fn link_summary_reports_a_kind_before_any_rtt_estimate_exists() {
         peer_id: vec![9; 32],
         kind: PathKind::Relayed,
         rtt_ms: None,
+        silent_secs: None,
     }];
     assert_eq!(link_summary(&paths).as_deref(), Some("relayed"));
 }
@@ -178,6 +183,7 @@ fn a_sub_millisecond_path_reports_under_one_ms_rather_than_zero() {
         peer_id: vec![5; 32],
         kind: PathKind::Direct,
         rtt_ms: Some(0),
+        silent_secs: None,
     }];
     assert_eq!(link_summary(&paths).as_deref(), Some("direct <1ms"));
 }

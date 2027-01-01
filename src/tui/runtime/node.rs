@@ -162,6 +162,14 @@ impl SharedLayoutRuntime {
                 (view.ready, view.controller_peer_id, view.controller_active),
             );
         }
+        // A pane is only live while its host answers, whatever was last received from it.
+        let silent = self
+            .transport
+            .paths()
+            .into_iter()
+            .filter(|path| path.silent_secs.is_some())
+            .map(|path| path.peer_id)
+            .collect::<Vec<_>>();
         for (pane_id, pane) in &self.remote {
             if pane.screen.screen().is_some() {
                 screens.insert(
@@ -173,10 +181,20 @@ impl SharedLayoutRuntime {
                 );
             }
             let view = pane.view_state();
+            let answering = !silent.contains(&pane.pane.host_peer_id);
             chrome.insert(
                 *pane_id,
-                (view.ready, view.controller_peer_id, view.controller_active),
+                (
+                    view.ready && answering,
+                    view.controller_peer_id,
+                    view.controller_active,
+                ),
             );
+        }
+        // One whose subscription ended is in neither map. Said out loud, or the client goes on
+        // drawing the last thing it was told.
+        for pane_id in self.tui.snapshot().panes.keys() {
+            chrome.entry(*pane_id).or_insert((false, None, false));
         }
         (
             self.tui.snapshot().clone(),
