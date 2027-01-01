@@ -972,3 +972,43 @@ fn temporary_cache_home() -> PathBuf {
         std::process::id()
     ))
 }
+
+/// Issue #156: names were cut to eleven characters, so two droplets were one row printed twice
+/// and the listed name was refused by the command that takes it.
+#[test]
+fn a_machine_is_listed_by_the_name_unpair_takes() {
+    let home = temporary_cache_home();
+    let config = home.join(".config/p2pmux");
+    fs::create_dir_all(&config).expect("config directory");
+    let names = [
+        "p2pmux-daily-20261019-091306",
+        "p2pmux-daily-20261019-101522",
+    ];
+    let record = names
+        .iter()
+        .map(|name| format!("[[machine]]\nname = \"{name}\"\n"))
+        .collect::<String>();
+    fs::write(config.join("pairing.toml"), record).expect("pairing record");
+
+    let listed = run_with_home(&home, &["machines"]);
+    let listed = String::from_utf8(listed.stdout).expect("UTF-8");
+    for name in names {
+        assert!(listed.contains(name), "{listed}");
+    }
+    let heading = listed.lines().next().expect("heading");
+    let row = listed
+        .lines()
+        .find(|line| line.starts_with(names[0]))
+        .expect("row");
+    assert_eq!(heading.find("STATUS"), row.find("asleep"), "{listed}");
+
+    let refused = run_with_home(&home, &["unpair", "p2pmux-dai"]);
+    assert!(!refused.status.success());
+    let refused = String::from_utf8(refused.stderr).expect("UTF-8");
+    assert!(
+        names.iter().all(|name| refused.contains(name)),
+        "it should say which names there are: {refused}"
+    );
+    assert!(run_with_home(&home, &["unpair", names[1]]).status.success());
+    fs::remove_dir_all(home).expect("remove home");
+}

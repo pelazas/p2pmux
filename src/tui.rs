@@ -52,7 +52,7 @@ pub use input::mouse::PaneMouseProtocol;
 pub(crate) use input::mouse::alternate_scroll_bytes;
 pub use multi_pane::MultiPaneTui;
 pub use pane::local::SharedLocalPane;
-pub use render::home::machine_line;
+pub use render::home::{machine_heading, machine_line, machine_name_width};
 pub use render::panes::{render_multi_pane, render_multi_pane_with_copy_feedback};
 pub use runtime::{RolePersist, SharedLayoutRuntime};
 pub(crate) use selection::copy_selection_to_clipboard;

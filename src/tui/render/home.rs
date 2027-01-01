@@ -1099,23 +1099,22 @@ fn render_previews(
 /// The same facts as a table under the agents, for a terminal too narrow to
 /// give a column away.
 fn machine_table(tui: &MultiPaneTui, theme: &UiTheme, width: u16) -> Vec<Line<'static>> {
+    let rows = machine_rows(tui);
+    let width = width.saturating_sub(1);
+    let name_width = machine_name_width(&rows, Some(width));
     let mut lines = vec![
         Line::raw(""),
         Line::styled(
-            format!(
-                " {:<12} {:<8} {:<14} {}",
-                "NAME", "STATUS", "ACCEPTS WORK", "RUNNING"
-            ),
+            format!(" {}", machine_heading(name_width)),
             Style::default()
                 .fg(theme.agent_overlay_muted)
                 .add_modifier(Modifier::BOLD),
         ),
     ];
-    let rows = machine_rows(tui);
     let (fleet, guests): (Vec<_>, Vec<_>) = rows.iter().partition(|row| row.owned);
     for machine in fleet {
         lines.push(Line::styled(
-            format!(" {}", machine_line(machine, Some(width.saturating_sub(1)))),
+            format!(" {}", machine_line(machine, name_width, Some(width))),
             Style::default().fg(theme.agent_overlay_foreground),
         ));
     }
@@ -1131,7 +1130,7 @@ fn machine_table(tui: &MultiPaneTui, theme: &UiTheme, width: u16) -> Vec<Line<'s
         ));
         for machine in guests {
             lines.push(Line::styled(
-                format!(" {}", machine_line(machine, Some(width.saturating_sub(1)))),
+                format!(" {}", machine_line(machine, name_width, Some(width))),
                 Style::default().fg(theme.agent_overlay_secondary),
             ));
         }
@@ -1163,13 +1162,40 @@ fn machine_strip(tui: &MultiPaneTui, theme: &UiTheme) -> Vec<Line<'static>> {
     vec![Line::raw(""), Line::from(spans)]
 }
 
+/// How wide the name column of this table has to be: as wide as the longest name, as far as
+/// `width` has room for the columns beside it.
+///
+/// A fixed eleven made two droplets named by the same prefix look like one machine, and
+/// printed names `p2pmux unpair` did not accept (issue #156).
+pub fn machine_name_width(machines: &[MachineRow], width: Option<u16>) -> usize {
+    const SHORTEST: usize = 11;
+    const OTHER_COLUMNS: usize = " ".len() + 9 + 15 + "99 agents".len();
+    let longest = machines
+        .iter()
+        .map(|machine| sanitize_single_line(&machine.name).chars().count())
+        .max()
+        .unwrap_or_default();
+    let room = width.map_or(usize::MAX, |width| {
+        usize::from(width).saturating_sub(OTHER_COLUMNS)
+    });
+    longest.min(room).max(SHORTEST)
+}
+
+/// The heading [`machine_line`] goes under.
+pub fn machine_heading(name_width: usize) -> String {
+    format!(
+        "{:<name_width$} {:<8} {:<14} RUNNING",
+        "NAME", "STATUS", "ACCEPTS WORK"
+    )
+}
+
 /// One machine, formatted identically on Home and in `p2pmux machines`, so the
 /// two can never drift into describing the same fleet differently.
 ///
 /// `width` is the room the line has, where the caller knows it. `None` is a
 /// caller printing to a terminal it does not measure -- `p2pmux machines`,
 /// whose output the shell wraps rather than clips.
-pub fn machine_line(machine: &MachineRow, width: Option<u16>) -> String {
+pub fn machine_line(machine: &MachineRow, name_width: usize, width: Option<u16>) -> String {
     let status = if machine.reachable { "ready" } else { "asleep" };
     // A dash means "never said", not "no". The answer is given on the machine
     // it is about and has no way back here, so printing `no` would show a
@@ -1186,8 +1212,8 @@ pub fn machine_line(machine: &MachineRow, width: Option<u16>) -> String {
         count => format!("{count} agents"),
     };
     let row = format!(
-        "{:<12} {:<8} {:<14} {running}",
-        truncate_trailing(&sanitize_single_line(&machine.name), 11),
+        "{:<name_width$} {:<8} {:<14} {running}",
+        truncate_trailing(&sanitize_single_line(&machine.name), name_width),
         status,
         accepts
     );
@@ -1289,7 +1315,7 @@ mod tests {
         HOME_KEYS_MACHINE_TIERS, HOME_KEYS_PAGED_TIERS, HOME_KEYS_PAGED_UPDATE_TIERS,
         HOME_KEYS_TIERS, HOME_KEYS_UPDATE_CORE, HOME_KEYS_UPDATE_TIERS, HOME_ROW_NO_HOOKS,
         format_home_row, header_line, home_card, home_elapsed, home_footer, home_kind_label,
-        machine_detail, machine_line,
+        machine_detail, machine_line, machine_name_width,
     };
     use crate::tui::render::footer::{FooterSegment, footer_segments_width};
     use crate::{
@@ -1641,15 +1667,34 @@ mod tests {
             ..here.clone()
         };
 
-        let line = machine_line(&here, None);
+        let line = machine_line(&here, 11, None);
         assert!(
             line.contains('—'),
             "a dash means never said, not a refusal nobody made: {line:?}"
         );
         assert!(line.contains("2 agents"), "{line:?}");
         assert!(line.contains("(this machine)"), "{line:?}");
-        assert!(machine_line(&there, None).contains("yes"));
-        assert!(machine_line(&there, None).contains("1 agent"));
+        assert!(machine_line(&there, 11, None).contains("yes"));
+        assert!(machine_line(&there, 11, None).contains("1 agent"));
+    }
+
+    #[test]
+    fn the_name_column_grows_to_its_longest_name_and_no_further_than_the_window() {
+        let named = |name: &str| MachineRow {
+            name: String::from(name),
+            peer_id: None,
+            owned: true,
+            reachable: false,
+            accepts_work: None,
+            agents: 0,
+            this_machine: false,
+        };
+        let rows = [named("a"), named("build-box-fra1")];
+        assert_eq!(machine_name_width(&rows[..1], None), 11);
+        assert_eq!(machine_name_width(&rows, None), 14);
+        assert_eq!(machine_name_width(&rows, Some(80)), 14);
+        assert_eq!(machine_name_width(&rows, Some(46)), 12);
+        assert_eq!(machine_name_width(&rows, Some(30)), 11);
     }
 
     /// The bar narrows by dropping whole hints, not by clipping a word.
@@ -1698,10 +1743,10 @@ mod tests {
             this_machine: true,
         };
 
-        let roomy = machine_line(&here, Some(80));
+        let roomy = machine_line(&here, 11, Some(80));
         assert!(roomy.contains("(this machine)"), "{roomy:?}");
 
-        let narrow = machine_line(&here, Some(58));
+        let narrow = machine_line(&here, 11, Some(58));
         assert!(
             !narrow.contains("(this"),
             "a marker that does not fit is left out whole: {narrow:?}"
@@ -1725,7 +1770,7 @@ mod tests {
             this_machine: false,
         };
 
-        assert!(machine_line(&asleep, None).contains("asleep"));
+        assert!(machine_line(&asleep, 11, None).contains("asleep"));
     }
 
     /// The line under a machine's name says what it is and what it is running.
