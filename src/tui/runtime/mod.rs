@@ -431,8 +431,33 @@ impl SharedLayoutRuntime {
     ///
     /// Travels the same headless route as `status`: the runtime holds the transport, so
     /// only it can see this, and only the client can draw it.
+    ///
+    /// Issue #165: a detached member's node keeps its connection open, so the
+    /// link outlives the person. Counting it said `×3` with one guest left.
+    /// It still counts when this session leans on it: that peer hosts a pane,
+    /// or coordinates.
     pub(crate) fn peer_paths(&self) -> Vec<crate::transport::PeerPath> {
-        self.transport.paths()
+        self.transport
+            .paths()
+            .into_iter()
+            .filter(|path| self.link_is_in_use(&path.peer_id))
+            .collect()
+    }
+
+    fn link_is_in_use(&self, peer: &[u8]) -> bool {
+        let layout = self.tui.snapshot();
+        let coordinates = match &self.control {
+            SharedControl::Host(_) => false,
+            SharedControl::Member(member) => member.coordinator_peer_id == peer,
+        };
+        layout.members.iter().any(|member| member.peer_id == peer)
+            && (coordinates
+                || layout.panes.values().any(|pane| pane.host_peer_id == peer)
+                || self
+                    .presence
+                    .iter()
+                    .find(|entry| entry.peer_id == peer)
+                    .is_none_or(|entry| entry.attached))
     }
 
     /// Whether this session is currently refusing new peers.
@@ -849,6 +874,38 @@ mod tests {
             .node_input(Some(1), b"echo hi\r".to_vec())
             .expect("input");
         assert_eq!(runtime.status(), "", "a free pane takes it");
+    }
+
+    /// Issue #165: the badge went on counting guests who had detached.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_link_counts_while_somebody_or_some_pane_is_at_the_other_end() {
+        let mut runtime = hosting_runtime().await;
+        let guest = vec![7; 32];
+        assert!(!runtime.link_is_in_use(&guest), "not a member");
+
+        let mut shared = runtime.tui.snapshot().clone();
+        shared.revision += 1;
+        shared.members.push(crate::layout::Member {
+            peer_id: guest.clone(),
+            display_name: String::from("guest"),
+            ..shared.members[0].clone()
+        });
+        runtime.tui.apply_snapshot(shared.clone()).expect("joined");
+        assert!(runtime.link_is_in_use(&guest), "joined, not yet heard from");
+
+        runtime.presence = vec![crate::protocol::Presence {
+            peer_id: guest.clone(),
+            generation: 1,
+            tab_id: shared.tabs[0].tab_id,
+            pane_id: 1,
+            attached: false,
+        }];
+        assert!(!runtime.link_is_in_use(&guest), "detached");
+
+        shared.revision += 1;
+        shared.panes.get_mut(&1).expect("pane").host_peer_id = guest.clone();
+        runtime.tui.apply_snapshot(shared).expect("their pane");
+        assert!(runtime.link_is_in_use(&guest), "their pane is on screen");
     }
 
     /// Issue #225: a zoomed pane drew a bigger box around the same terminal.
