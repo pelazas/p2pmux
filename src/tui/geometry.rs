@@ -284,9 +284,19 @@ pub(in crate::tui) fn contains_split_for_pane(node: &Node, pane_id: PaneId, axis
         false
     }
 }
+/// The smallest grid a pane's terminal is given, however little of it shows.
+///
+/// Two columns is what one wide character needs, and two rows is what a line
+/// that wraps needs to have somewhere to go. A window too small to draw that
+/// clips it; asking the terminal parser to live in less ended the session.
+const MIN_PANE_GRID: u16 = 2;
+
 pub(crate) fn grid_for_pane(rect: Rect) -> (u16, u16) {
     let content = pane_content_rect(rect);
-    (content.height.max(1), content.width.max(1))
+    (
+        content.height.max(MIN_PANE_GRID),
+        content.width.max(MIN_PANE_GRID),
+    )
 }
 pub(crate) fn initial_root_pane_grid(cols: u16, rows: u16) -> (u16, u16) {
     grid_for_pane(Rect::new(0, 0, cols, rows.saturating_sub(2)))
