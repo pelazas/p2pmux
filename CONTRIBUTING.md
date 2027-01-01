@@ -44,7 +44,8 @@ cargo check --all-targets --all-features
 ```
 
 A few tests talk to the network or spawn PTYs and flake on a loaded machine. If one fails, rerun it
-alone before assuming your change caused it.
+alone before assuming your change caused it. Some start your own `$SHELL`, so a slow startup file
+can fail them; `SHELL=/bin/sh cargo test --all-features` takes it out of the picture.
 
 ## What gets merged
 

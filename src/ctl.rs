@@ -633,6 +633,8 @@ pub fn receive_json_part<T: for<'de> Deserialize<'de>>(
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use super::*;
 
     #[test]
@@ -654,10 +656,17 @@ mod tests {
         ));
 
         drop(sender);
-        assert_eq!(
-            read().expect_err("closed").kind(),
-            io::ErrorKind::UnexpectedEof
-        );
+        // Another test starting a child process can hold a copy of `sender` until
+        // that child execs, so the close may take a few reads to show.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let closed = loop {
+            match read() {
+                Ok(None) => assert!(Instant::now() < deadline, "the close never arrived"),
+                Ok(Some(message)) => panic!("unexpected message: {message:?}"),
+                Err(error) => break error,
+            }
+        };
+        assert_eq!(closed.kind(), io::ErrorKind::UnexpectedEof);
     }
 
     #[test]
