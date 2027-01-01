@@ -1145,6 +1145,41 @@ fn locking_governs_the_door_without_evicting_anyone() {
     );
 }
 
+/// Issue #175: a peer id lasts as long as its process, so a member whose p2pmux restarted was
+/// refused by a locked session as a stranger.
+#[test]
+fn a_restarted_member_is_recognised_by_the_machine_it_proves() {
+    let identity = |machine: &iroh::SecretKey, signed_for: &[u8]| p2pmux::layout::MemberIdentity {
+        display_name: String::from("gina"),
+        kind: p2pmux::layout::MemberKind::Person,
+        machine_id: machine.public().as_bytes().to_vec(),
+        machine_proof: machine.sign(signed_for).to_bytes().to_vec(),
+    };
+    let laptop = iroh::SecretKey::from_bytes(&[41; 32]);
+    let stranger = iroh::SecretKey::from_bytes(&[42; 32]);
+    let before = host_b();
+    let after = endpoint(3, 4103).id.as_bytes().to_vec();
+
+    let mut coordinator = coordinator();
+    coordinator.remember_admitted(before.clone());
+    coordinator.remember_machine(&before, identity(&laptop, &before));
+    coordinator.set_locked(true);
+
+    assert!(!coordinator.is_admitted(&after), "the peer id is new");
+    assert!(coordinator.is_admitted_machine(&after, identity(&laptop, &after)));
+    assert!(!coordinator.is_admitted_machine(&after, identity(&stranger, &after)));
+    assert!(
+        !coordinator.is_admitted_machine(&after, identity(&laptop, &before)),
+        "a proof made for another peer is somebody else's"
+    );
+
+    coordinator.revoke(before);
+    assert!(
+        !coordinator.is_admitted_machine(&after, identity(&laptop, &after)),
+        "restarting does not undo a revocation"
+    );
+}
+
 #[test]
 fn admission_is_remembered_independently_of_the_member_roster() {
     // `is_admitted` deliberately does not read the member list: a member removed during a

@@ -258,8 +258,8 @@ arrow never leaves sideways when there is somewhere it should have gone.
   and its header reads `locked by <name>` for everyone else.
 - `Ctrl+P`, then `Shift+L`: lock the whole session. The coordinator then refuses any peer that
   has never joined it, telling them the session is locked rather than just dropping them. Peers
-  already inside are untouched, and one that reconnects after a drop is still let back in. The tab
-  bar reads `locked` while it holds. Coordinator only; a guest is told so.
+  already inside are untouched, and one that reconnects after a drop is still let back in, as is a
+  member whose p2pmux was restarted on the same machine. The tab bar reads `locked` while it holds. Coordinator only; a guest is told so.
 - `Ctrl+P`, then `e`: rename the focused pane for every admitted member. Enter saves; Esc
   cancels; a blank title restores `Pane #N`.
 - `Ctrl+P`, then `z`: zoom the focused pane to the whole content area, and again to give the
