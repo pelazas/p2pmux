@@ -15,6 +15,8 @@ use std::{
 use getrandom::fill;
 use serde::{Deserialize, Serialize};
 
+use crate::ticket::JoinTicket;
+
 const VERSION: u32 = 1;
 
 const CITY_NAMES: &[&str] = &[
@@ -267,10 +269,25 @@ impl LocalSession {
     /// Empty on either side is `false`: a record whose node has not published
     /// a ticket yet says nothing about which session it is in, and guessing
     /// "the same one" there would hide a session that is genuinely elsewhere.
+    ///
+    /// The session a ticket names is compared, not its text. A coordinator
+    /// rewrites its ticket once it knows its public addresses, and a takeover
+    /// writes another, so two members of one session often hold different
+    /// strings — and the inbox listed every agent of the other one twice.
     pub fn shares_session_with(&self, other: &Self) -> bool {
-        self.tickets
-            .iter()
-            .any(|ticket| other.tickets.iter().any(|theirs| theirs == ticket))
+        self.tickets.iter().any(|ticket| {
+            other
+                .tickets
+                .iter()
+                .any(|theirs| theirs == ticket || same_session(theirs, ticket))
+        })
+    }
+}
+
+fn same_session(one: &str, other: &str) -> bool {
+    match (one.parse::<JoinTicket>(), other.parse::<JoinTicket>()) {
+        (Ok(one), Ok(other)) => one.session_id() == other.session_id(),
+        _ => false,
     }
 }
 
@@ -1078,6 +1095,27 @@ mod tests {
         assert!(!here.shares_session_with(&other));
         assert!(!other.shares_session_with(&there));
         assert_ne!(here.name, there.name, "the names never had to agree");
+    }
+
+    /// The coordinator's ticket is rewritten when it comes online, and a guest keeps the one
+    /// it joined with.
+    #[test]
+    fn a_ticket_reissued_with_new_addresses_still_names_the_same_session() {
+        let key = iroh::SecretKey::from_bytes(&[7; 32]).public();
+        let ticket = |session: u8, port: u16| {
+            let address = iroh::EndpointAddr::new(key)
+                .with_ip_addr(std::net::SocketAddr::from(([127, 0, 0, 1], port)));
+            JoinTicket::from_parts(vec![session; 32], address)
+                .expect("ticket")
+                .to_string()
+        };
+        let record = |ticket: String| LocalSession {
+            name: String::from("calgary"),
+            tickets: vec![ticket],
+        };
+
+        assert!(record(ticket(1, 4000)).shares_session_with(&record(ticket(1, 5000))));
+        assert!(!record(ticket(1, 4000)).shares_session_with(&record(ticket(2, 4000))));
     }
 
     /// A node that has not published a ticket yet says nothing about which
