@@ -149,12 +149,12 @@ def run_once(index: int, verbose: bool) -> list[tuple[str, bool, str]]:
         # the difference between "idle" and "the host vanished".
         # Deadline is 60s because detecting a dead peer is a transport-level timeout:
         # measured by hand, `pane N disconnected; retrying` lands at ~35s and
-        # `layout coordinator disconnected` at ~48s. That latency is a separate concern
+        # `coordinator unreachable; taking over in Ns` at ~48s. That latency is a separate concern
         # from whether the message reaches the user at all, which is what this asserts.
         told = []
         for peer in (g1, g2):
             try:
-                peer.wait_for(r"(?i)disconnect", timeout=60)
+                peer.wait_for(r"(?i)disconnect|coordinator unreach", timeout=60)
                 told.append(True)
             except (DeadlineExceeded, AssertionError):
                 told.append(False)

@@ -88,10 +88,13 @@ def peer_env(log: Path) -> dict[str, str]:
 
 
 def announcements(log: Path) -> int:
-    """How many completion announcements the client has made so far."""
+    """How many completions in this session's panes the client has announced so far.
+
+    `pane=0` is an agent outside p2pmux: on a developer's machine, their own sessions.
+    """
     if not log.exists():
         return 0
-    return sum(1 for line in log.read_text(errors="replace").split("\n") if "agent_completion" in line)
+    return sum(1 for line in log.read_text(errors="replace").split("\n") if "agent_completion" in line and not line.endswith("pane=0"))
 
 
 def run_once(index: int, verbose: bool) -> list[tuple[str, bool, str]]:
@@ -214,8 +217,12 @@ def run_once(index: int, verbose: bool) -> list[tuple[str, bool, str]]:
         panel = agent_panel(overlay)
         check(
             "the fake agent is classified as a claude agent",
-            "claude" in panel,
-            overlay[:400],
+            # The title line, and two below it where the agent is running: a developer's own
+            # `claude` is listed here too, and says it is outside p2pmux.
+            any("claude" in row and "outside p2pmux" not in where
+                for row, where in zip(panel.split("\n"), panel.split("\n")[2:])
+                if "●" in row or "○" in row or "✓" in row),
+            overlay,
         )
 
         for peer in (host, guest):

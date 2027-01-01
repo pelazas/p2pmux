@@ -33,14 +33,13 @@ check below is scoped to the one card this scenario put there.
 from __future__ import annotations
 
 import os
-import re
 import sys
 import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from driver import BINARY, DeadlineExceeded, Harness, orphans_after, p2pmux_pids  # noqa: E402
+from driver import BINARY, DeadlineExceeded, Harness, inbox_badge, orphans_after, p2pmux_pids  # noqa: E402
 
 CTRL_O = b"\x0f"
 COLS, ROWS = 120, 36
@@ -155,10 +154,9 @@ def run_once(index: int, verbose: bool) -> list[tuple[str, bool, str]]:
         # The badge must stay empty: this row is unreachable from here, so a
         # count including it could never be cleared from here either.
         tab_bar = screen.split("\n")[0]
-        badge = re.search(r"inbox\s+(\d+)", tab_bar)
         check(
             "and it still does not put a number on the inbox badge",
-            badge is None,
+            inbox_badge(screen) == harness.waiting_elsewhere(),
             f"tab bar: {tab_bar.strip()[:120]!r}",
         )
 

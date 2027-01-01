@@ -127,6 +127,46 @@ def session_store_dirs_for(home: Path) -> list[Path]:
     ]
 
 
+def agent_status_dir() -> Path:
+    """Where p2pmux keeps the status of agents outside its panes. Not under HOME."""
+    # macOS ignores XDG_RUNTIME_DIR, as `socket_dir` in src/session_store.rs does.
+    runtime = None if sys.platform == "darwin" else os.environ.get("XDG_RUNTIME_DIR")
+    base = Path(runtime) / "p2pmux" if runtime else Path(f"/tmp/p2pmux-{os.getuid()}")
+    return base / "agents"
+
+
+def read_agent_status(pid: int) -> dict | None:
+    try:
+        return json.loads((agent_status_dir() / f"{pid}.json").read_text())
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def pid_is_running(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def agents_with_status() -> dict[int, int | None]:
+    """Every agent that has reported a status on this machine, by pid, with its start time."""
+    return {
+        int(path.stem): record.get("start_time")
+        for path in agent_status_dir().glob("*.json")
+        if path.stem.isdigit() and (record := read_agent_status(int(path.stem)))
+    }
+
+
+def inbox_badge(screen: str) -> int:
+    """The number on the tab bar's inbox badge, or 0 when it carries none."""
+    found = re.search(r"inbox\s+(\d+)", screen.split("\n", 1)[0])
+    return int(found.group(1)) if found else 0
+
+
 def sandbox_environ() -> dict[str, str]:
     """This process's environment with any live pane's markers taken out.
 
@@ -577,6 +617,10 @@ class Harness:
         self.scenario = scenario
         self.keep_home = keep_home
         self.peers: list[Peer] = []
+        # One per guest started through `start_guest`, inside `home`.
+        self.guest_homes: list[Path] = []
+        # Agents that were here first, so `waiting_elsewhere` never counts the scenario's own.
+        self.agents_before = agents_with_status()
         self.home = Path(tempfile.mkdtemp(prefix="p2pmux-e2e-"))
         self._baseline_pids: set[int] = set()
         self.killed_orphans: list[int] = []
@@ -673,6 +717,34 @@ class Harness:
             time.sleep(0.1)
         raise AssertionError(f"no ticket appeared for session {name!r} within {timeout}s")
 
+    def start_guest(
+        self,
+        name: str,
+        ticket: str,
+        cols: int = DEFAULT_COLS,
+        rows: int = DEFAULT_ROWS,
+        home: Path | None = None,
+    ) -> Peer:
+        """Start joining a room, without waiting to see whether it works.
+
+        Each guest gets a HOME of its own, as a second machine would have. `join` attaches
+        to the session's existing member when this HOME already has one, so a second guest
+        in the same HOME is refused as `already attached` instead of joining. Pass
+        `home=self.home` to test exactly that: a guest on the host's own machine.
+        """
+        if home is None:
+            home = self.home / f"guest-{name}"
+        home.mkdir(exist_ok=True)
+        if home != self.home and home not in self.guest_homes:
+            self.guest_homes.append(home)
+        return self.spawn(
+            name,
+            ["join", ticket, "--name", name],
+            cols=cols,
+            rows=rows,
+            env={"HOME": str(home)},
+        )
+
     def join_room(
         self,
         name: str,
@@ -680,15 +752,33 @@ class Harness:
         cols: int = DEFAULT_COLS,
         rows: int = DEFAULT_ROWS,
         timeout: float = 30.0,
+        home: Path | None = None,
     ) -> Peer:
         """Join an existing room and wait until the shared layout has rendered."""
-        guest = self.spawn(name, ["join", ticket, "--name", name], cols=cols, rows=rows)
+        guest = self.start_guest(name, ticket, cols=cols, rows=rows, home=home)
         guest.wait_ready(timeout=timeout)
         guest.wait_for(r"Pane #\d+", timeout=timeout)
         return guest
 
+    def waiting_elsewhere(self) -> int:
+        """How many agents that are not this scenario's are waiting for a person now.
+
+        The inbox lists every agent on the machine, whatever HOME it runs under, so on a
+        developer's Mac the badge also counts their own Claude sessions. A check on the
+        badge has to allow for those. Only agents that were already running when this
+        harness started are counted: a later one may be the scenario's own.
+        """
+        return sum(
+            1
+            for pid, start in self.agents_before.items()
+            if (record := read_agent_status(pid))
+            and record.get("start_time") == start
+            and record.get("state") == "pending"
+            and pid_is_running(pid)
+        )
+
     def session_descriptors(self) -> list[dict]:
-        """The session records p2pmux wrote inside this sandbox HOME."""
+        """The session records p2pmux wrote inside this sandbox's HOMEs."""
         found = []
         seen: set[tuple[int, int]] = set()
         for store in self.session_store_dirs():
@@ -705,8 +795,12 @@ class Harness:
         return found
 
     def session_store_dirs(self) -> list[Path]:
-        """The session stores that belong to this harness's scratch HOME."""
-        return session_store_dirs_for(self.home)
+        """The session stores that belong to this harness's scratch HOMEs."""
+        return [
+            store
+            for home in (self.home, *self.guest_homes)
+            for store in session_store_dirs_for(home)
+        ]
 
     def node_pids(self) -> dict[str, int]:
         """{session_id: pid} for the detached `__node` workers owned by this sandbox.
@@ -745,8 +839,8 @@ class Harness:
     def _own_node_pids(self) -> set[int]:
         """Node pids this harness's peers created, from their scratch session store.
 
-        Every peer runs with `HOME=self.home`, so this store lists exactly the sessions
-        this run is responsible for, and each descriptor records its detached node's pid.
+        Every peer runs with a HOME inside this sandbox, so these stores list exactly the
+        sessions this run is responsible for, and each descriptor records its detached node's pid.
         """
         pids: set[int] = set()
         seen: set[tuple[int, int]] = set()
@@ -854,27 +948,18 @@ def agent_panel(screen: str) -> str:
     `AgentKind::display_label` is no longer what the overlay renders. The panel drawing
     in USAGE.md is the reference.
 
-    Home draws the agents down the left of a vertical divider with the machines
-    list on the right, under a plain `Agents` heading -- not inside a box. This
-    used to look for a `┌` on the heading line, found none, and returned the
-    empty string, so every assertion scoped to the panel failed no matter what
-    was on screen. Both shapes are accepted now: the border, if a build ever
-    draws one again, and the divider.
+    Home draws the agents down the left, under an `Agents` heading that also says how many
+    need you, with previews of the panes in boxes on the right and the machines list
+    below. The previews may be shorter than the list, so only `Machines` ends it.
     """
     rows: list[str] = []
     inside = False
     for line in screen.split("\n"):
-        # The agents column is whatever sits left of the first divider.
-        left = line.split("│")[0].rstrip()
+        left = re.split("[│┌└]", line)[0].rstrip()
         if not inside:
-            if "Agents" in line and ("┌" in line or left.strip() == "Agents"):
-                inside = True
+            inside = re.match(r"Agents( ·|$)", left.strip()) is not None
             continue
-        if "└" in line:
-            break
-        # The key hints run the full width under both columns, and are the
-        # bottom of the screen rather than part of either.
-        if "│" not in line and left.strip():
+        if left.strip() == "Machines":
             break
         rows.append(left)
     return "\n".join(rows)

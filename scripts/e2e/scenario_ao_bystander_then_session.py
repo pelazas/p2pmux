@@ -33,7 +33,6 @@ check below is scoped to the two cards this scenario put there.
 from __future__ import annotations
 
 import os
-import re
 import subprocess
 import sys
 import time
@@ -45,6 +44,7 @@ from driver import (  # noqa: E402
     BINARY,
     DeadlineExceeded,
     Harness,
+    inbox_badge,
     orphans_after,
     p2pmux_pids,
     sandbox_environ,
@@ -76,6 +76,7 @@ sleep 900
 
 # The bystander never asks for anything: `running` keeps it off the badge, so
 # the badge assertion below is about the pane-hosted agent alone.
+BYSTANDER_SAYS = "reading somebody else terminal"
 BYSTANDER = """
 echo $$ > "$1"
 printf '{"message":"reading somebody else terminal"}' \
@@ -158,7 +159,7 @@ def run_once(index: int, verbose: bool) -> list[tuple[str, bool, str]]:
             # while the map has nothing in it worth having.
             try:
                 mine.wait_until(
-                    lambda s: OUTSIDE in s, timeout=60, what="the bystander's row"
+                    lambda s: OUTSIDE in s and BYSTANDER_SAYS in s, timeout=60, what="the bystander's row"
                 )
             except DeadlineExceeded:
                 check("the observer sees the agent outside p2pmux first", False, mine.snapshot()[:600])
@@ -180,9 +181,10 @@ def run_once(index: int, verbose: bool) -> list[tuple[str, bool, str]]:
             open_inbox(mine)
             try:
                 screen = mine.wait_until(
-                    lambda s: WAY_IN in s,
+                    # The row arrives before its state does, still drawn as running.
+                    lambda s: WAY_IN in s and "needs you" in "".join(card_holding(s, WAY_IN)),
                     timeout=60,
-                    what="the other session's agent naming its session",
+                    what="the other session's agent naming its session and asking",
                 )
             except DeadlineExceeded:
                 screen = mine.snapshot()
@@ -216,14 +218,14 @@ def run_once(index: int, verbose: bool) -> list[tuple[str, bool, str]]:
             # The bystander is the control: it must not be relabelled either.
             check(
                 "the bystander is still outside p2pmux",
-                OUTSIDE in screen,
+                any(BYSTANDER_SAYS in above and OUTSIDE in below
+                    for above, below in zip(screen.split("\n"), screen.split("\n")[1:])),
                 summary,
             )
             tab_bar = screen.split("\n")[0]
-            badge = re.search(r"inbox\s+(\d+)", tab_bar)
             check(
                 "and nothing has put a number on the inbox badge",
-                badge is None,
+                inbox_badge(screen) == harness.waiting_elsewhere(),
                 f"tab bar: {tab_bar.strip()[:120]!r}",
             )
         finally:

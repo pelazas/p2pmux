@@ -31,6 +31,7 @@ from driver import (  # noqa: E402
     BINARY,
     DeadlineExceeded,
     Harness,
+    inbox_badge,
     orphans_after,
     p2pmux_pids,
     sandbox_environ,
@@ -145,7 +146,7 @@ def run_once(index: int, verbose: bool) -> list[tuple[str, bool, str]]:
             )
             check(
                 "the header counts it, so the badge a human watches includes it",
-                "needs you" in screen and "inbox 1" in screen,
+                "needs you" in screen and inbox_badge(screen) == harness.waiting_elsewhere() + 1,
                 screen.split("\n")[0][:120],
             )
             check(
@@ -166,7 +167,7 @@ def run_once(index: int, verbose: bool) -> list[tuple[str, bool, str]]:
             gone = False
             while time.monotonic() < deadline:
                 time.sleep(2.0)
-                if "needs you" not in peer.snapshot():
+                if BLOCKED_ON.split(":")[0] not in peer.snapshot():
                     gone = True
                     break
             check(

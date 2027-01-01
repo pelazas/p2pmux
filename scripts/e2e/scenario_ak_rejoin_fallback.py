@@ -12,6 +12,10 @@ here. Write it into this sandbox's pairing record as a ticket that came from
 somewhere else (`offered_here = false`, so `rejoin_ticket` is willing to dial
 it) and run bare `p2pmux`.
 
+The fleet's directory has to be out of reach too. It is what bare `p2pmux` asks first, and
+it dials the stored ticket only when nobody can tell it better; so the directory is pointed
+at a closed local port.
+
 What must then be true:
 
   1. the rejoin is attempted, fails, and a local session starts (this already worked);
@@ -113,7 +117,9 @@ def run_once(index: int, verbose: bool) -> list[tuple[str, bool, str]]:
             f'ticket = "{ticket}"\n'
             "accepts_work = false\n"
             "offered_here = false\n"
+            f'fleet_key = "{"ab" * 32}"\n'
         )
+        env["P2PMUX_RENDEZVOUS_URL"] = "http://127.0.0.1:9"
 
         # 1. Bare `p2pmux`: rejoin is attempted, fails, a local session starts.
         #

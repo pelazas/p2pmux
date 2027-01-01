@@ -101,8 +101,8 @@ def run_once(index: int, verbose: bool) -> list[tuple[str, bool, str]]:
     # --- Phase 3: two peers joining at the same instant.
     with Harness(f"g-simul-{index}") as harness:
         host, room_ticket = harness.create_room("host")
-        a = harness.spawn("a", ["join", room_ticket, "--name", "aaa"])
-        b = harness.spawn("b", ["join", room_ticket, "--name", "bbb"])
+        a = harness.start_guest("aaa", room_ticket)
+        b = harness.start_guest("bbb", room_ticket)
         joined = []
         for peer in (a, b):
             try:
@@ -130,7 +130,7 @@ def run_once(index: int, verbose: bool) -> list[tuple[str, bool, str]]:
         host, room_ticket = harness.create_room("host")
         guests = []
         for n in range(1, 8):  # host + 7 guests == MAX_MEMBERS (8)
-            guest = harness.spawn(f"g{n}", ["join", room_ticket, "--name", f"g{n}"])
+            guest = harness.start_guest(f"g{n}", room_ticket)
             guests.append(guest)
             time.sleep(1.2)  # stagger so the coordinator admits them in order
 
@@ -146,7 +146,7 @@ def run_once(index: int, verbose: bool) -> list[tuple[str, bool, str]]:
               f"only {admitted}/7 guests got in")
 
         # The 9th member (8th guest) must be refused, not admitted and not hung.
-        over = harness.spawn("over", ["join", room_ticket, "--name", "over"])
+        over = harness.start_guest("over", room_ticket)
         over_code = wait_exit(over, timeout=60)
         got_in = False
         if over_code is None:

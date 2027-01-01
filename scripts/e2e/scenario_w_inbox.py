@@ -31,6 +31,7 @@ from driver import (  # noqa: E402
     BINARY,
     DeadlineExceeded,
     Harness,
+    inbox_badge,
     orphans_after,
     p2pmux_pids,
 )
@@ -99,6 +100,15 @@ def seed_update_check(home: Path, version: str) -> None:
     directory.mkdir(parents=True, exist_ok=True)
     (directory / "update-check.json").write_text(
         json.dumps({"latest": f"v{version}", "checked_unix_ms": int(time.time() * 1000)})
+    )
+
+
+def own_row_is_selected(screen: str) -> bool:
+    """Whether the inbox cursor is on the agent this scenario blocked."""
+    lines = screen.split("\n")
+    return any(
+        line.startswith("›") and BLOCKED_ON.split(":")[0] in below
+        for line, below in zip(lines, lines[1:])
     )
 
 
@@ -242,14 +252,16 @@ def run_once(index: int, verbose: bool) -> list[tuple[str, bool, str]]:
             "needs you" in screen and "permission" in screen,
             screen[:600],
         )
+        # On a developer's machine their own waiting agents are counted too.
+        waiting = harness.waiting_elsewhere() + 1
         check(
             "the header counts exactly the agent a hook reported as blocked",
-            "Agents · 1 needs you" in screen,
+            f"Agents · {waiting} need{'s' if waiting == 1 else ''} you" in screen,
             [line for line in screen.split("\n") if "Agents" in line][:2],
         )
         check(
             "the badge carries the same count",
-            "inbox 1" in screen,
+            inbox_badge(screen) == waiting,
             screen.split("\n")[0][:120],
         )
         check(
@@ -271,7 +283,13 @@ def run_once(index: int, verbose: bool) -> list[tuple[str, bool, str]]:
             f"blocked at {blocked_line}, unreported at {unknown_line}",
         )
 
-        # Enter lands on the tab holding that agent's terminal.
+        # Enter lands on the tab holding that agent's terminal. Other agents waiting on
+        # this machine may be listed first, so move down to the one this scenario started.
+        for _ in range(20):
+            if own_row_is_selected(peer.snapshot()):
+                break
+            peer.send(b"\x1b[B")
+            time.sleep(0.3)
         peer.send(b"\r")
         time.sleep(2.0)
         screen = peer.snapshot()
