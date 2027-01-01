@@ -212,3 +212,53 @@ fn pane_shells_learn_their_pane_id_and_plain_shells_do_not() {
     assert!(run_until(&mut pair, both, "pair=[7]").contains("pair=[7][]"));
     pair.shutdown().expect("PTY should shut down cleanly");
 }
+
+/// Issue #169: the reader used to queue without limit, so a few seconds of
+/// `yes` became minutes of drawing that Ctrl+C could not take back.
+#[test]
+fn unread_output_makes_the_program_wait_instead_of_piling_up() {
+    let size = PtySize {
+        rows: 24,
+        cols: 80,
+        pixel_width: 0,
+        pixel_height: 0,
+    };
+    let done = std::env::temp_dir().join(format!("p2pmux-backlog-{}", std::process::id()));
+    let _ = fs::remove_file(&done);
+    let spawn = || {
+        let mut command = CommandBuilder::new("/bin/sh");
+        command.args(["-c", "yes | head -c 4000000; : > \"$DONE\""]);
+        command.env("DONE", &done);
+        PtyHost::spawn(command, size).expect("spawn")
+    };
+
+    let mut host = spawn();
+    thread::sleep(Duration::from_secs(1));
+    assert!(
+        !done.exists(),
+        "four megabytes nobody has read were taken off the terminal anyway"
+    );
+    // Reading is what lets it finish.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !done.exists() {
+        assert!(Instant::now() < deadline, "the program never got to finish");
+        if host.try_read_output().expect("read").is_none() {
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+    host.shutdown().expect("shutdown");
+    let _ = fs::remove_file(&done);
+
+    // Closing a pane in that state has to get past a reader with no room left
+    // and a child blocked on the terminal behind it.
+    let mut host = spawn();
+    thread::sleep(Duration::from_millis(500));
+    let started = Instant::now();
+    host.shutdown().expect("shutdown");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "shutdown took {:?}",
+        started.elapsed()
+    );
+    let _ = fs::remove_file(&done);
+}

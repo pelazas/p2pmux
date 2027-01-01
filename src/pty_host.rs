@@ -6,7 +6,7 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::{
-        OnceLock,
+        Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError,
         mpsc::{self, Receiver, TryRecvError},
     },
     thread::{self, JoinHandle},
@@ -18,6 +18,60 @@ use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system}
 pub const PANE_ID_ENV: &str = "P2PMUX_PANE_ID";
 /// Environment variable naming this node's local IPC socket.
 pub const SOCKET_ENV: &str = "P2PMUX_SOCK";
+
+/// How much output may wait for the node before the reader stops reading.
+///
+/// About what one turn of draining takes. Past that the program has to wait,
+/// which is what a terminal does: without a bound, three seconds of `yes`
+/// queued minutes of drawing, and Ctrl+C could not take back what was already
+/// in memory. Counted in bytes, because a shell drawing its prompt makes many
+/// reads of very little.
+const MAX_QUEUED_OUTPUT_BYTES: usize = 256 * 1024;
+
+/// Output read but not yet taken, which the reader waits on for room.
+struct OutputBacklog {
+    /// Bytes waiting, or `None` once nobody is going to take them.
+    waiting: Mutex<Option<usize>>,
+    room: Condvar,
+}
+
+impl OutputBacklog {
+    fn open() -> Self {
+        Self {
+            waiting: Mutex::new(Some(0)),
+            room: Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Option<usize>> {
+        self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Wait for room, then count `bytes` in. Never waits once closed.
+    fn add(&self, bytes: usize) {
+        let mut waiting = self
+            .room
+            .wait_while(self.lock(), |waiting| {
+                waiting.is_some_and(|waiting| waiting >= MAX_QUEUED_OUTPUT_BYTES)
+            })
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(waiting) = waiting.as_mut() {
+            *waiting += bytes;
+        }
+    }
+
+    fn take(&self, bytes: usize) {
+        if let Some(waiting) = self.lock().as_mut() {
+            *waiting = waiting.saturating_sub(bytes);
+        }
+        self.room.notify_one();
+    }
+
+    fn close(&self) {
+        *self.lock() = None;
+        self.room.notify_one();
+    }
+}
 
 static AGENT_SOCKET_PATH: OnceLock<PathBuf> = OnceLock::new();
 
@@ -42,7 +96,9 @@ pub struct PtyHost {
     writer: Option<Box<dyn Write + Send>>,
     master: Option<Box<dyn MasterPty + Send>>,
     child: Option<Box<dyn Child + Send + Sync>>,
-    output_rx: Receiver<std::io::Result<Vec<u8>>>,
+    /// `None` once shut down.
+    output_rx: Option<Receiver<std::io::Result<Vec<u8>>>>,
+    backlog: Arc<OutputBacklog>,
     output_closed: bool,
     reader_join: Option<JoinHandle<()>>,
 }
@@ -56,14 +112,20 @@ impl PtyHost {
         let mut reader = pair.master.try_clone_reader()?;
         let child = pair.slave.spawn_command(command)?;
         let (output_tx, output_rx) = mpsc::channel();
+        let backlog = Arc::new(OutputBacklog::open());
+        let reader_backlog = Arc::clone(&backlog);
         let reader_join = thread::spawn(move || {
             let mut buffer = vec![0; 4096];
             loop {
                 match reader.read(&mut buffer) {
                     Ok(0) => break,
                     Ok(count) => {
+                        reader_backlog.add(count);
+                        // Nobody is listening after a shutdown, but the
+                        // child still has to get rid of its last output before
+                        // it can exit, so keep reading to the end.
                         if output_tx.send(Ok(buffer[..count].to_vec())).is_err() {
-                            break;
+                            continue;
                         }
                         // The node sleeps while nothing is happening. This is
                         // what wakes it, instead of a timer.
@@ -81,7 +143,8 @@ impl PtyHost {
             writer: Some(writer),
             master: Some(pair.master),
             child: Some(child),
-            output_rx,
+            output_rx: Some(output_rx),
+            backlog,
             output_closed: false,
             reader_join: Some(reader_join),
         })
@@ -177,9 +240,15 @@ impl PtyHost {
 
     /// Return the next currently available output chunk, if any.
     pub fn try_read_output(&mut self) -> Result<Option<Vec<u8>>, Box<dyn Error>> {
-        match self.output_rx.try_recv() {
+        let Some(output_rx) = self.output_rx.as_ref() else {
+            return Ok(None);
+        };
+        match output_rx.try_recv() {
             Ok(Ok(bytes)) if bytes.is_empty() => Ok(None),
-            Ok(Ok(bytes)) => Ok(Some(bytes)),
+            Ok(Ok(bytes)) => {
+                self.backlog.take(bytes.len());
+                Ok(Some(bytes))
+            }
             Ok(Err(error)) => Err(error.into()),
             Err(TryRecvError::Empty) => Ok(None),
             Err(TryRecvError::Disconnected) => {
@@ -230,6 +299,9 @@ impl PtyHost {
 
     /// Stop the child, release its PTY handles, and join the reader once.
     pub fn shutdown(&mut self) -> Result<(), Box<dyn Error>> {
+        // First: a reader waiting for room would never see EOF.
+        self.output_rx.take();
+        self.backlog.close();
         if let Some(mut child) = self.child.take()
             && child.try_wait()?.is_none()
         {

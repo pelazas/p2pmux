@@ -19,8 +19,8 @@ pub(crate) const SCROLLBACK_LINES: usize = 10_000;
 /// A vt100 row is a cell for every column, about 32 bytes each, whether or not
 /// the line had anything on it. Ten thousand of those is tens of megabytes per
 /// pane, and the allocator does not hand that back when the pane closes.
-/// The parser only needs a short run of rows to notice what just scrolled off;
-/// everything older is kept below as the text of the line.
+/// The parser keeps a short run so that scrolling back a little is an offset on
+/// its own rows; the whole history is kept below as the text of each line.
 const PARSER_SCROLLBACK: usize = 64;
 const SNAPSHOT_HEADER_BYTES: usize = 5;
 
@@ -429,11 +429,10 @@ pub(crate) struct HistoryLine {
 
 pub struct HostScreen {
     parser: vt100::Parser<PaneCallbacks>,
-    /// Lines that have left the parser's own short scrollback, oldest first.
+    /// Every line that has scrolled off, oldest first, up to
+    /// [`SCROLLBACK_LINES`]. The newest of them are in the parser's own short
+    /// scrollback as well.
     history: VecDeque<HistoryLine>,
-    /// The parser's current scrollback, oldest first. A line moves into
-    /// `history` at the moment the parser is about to drop it.
-    staged: Vec<HistoryLine>,
     /// Baseline for `state_diff`, held one batch behind `parser`.
     ///
     /// This used to be a clone of the live screen, but `vt100::Screen::clone` copies the
@@ -445,9 +444,6 @@ pub struct HostScreen {
     current: ScreenFrame,
     kitty_keyboard: KittyKeyboardTracker,
     history_end: u64,
-    /// Retained scrollback rows, tracked here because reading it from the screen means
-    /// moving the scrollback offset, which needs `&mut` that `history_metadata` lacks.
-    retained_scrollback: usize,
     /// Carries VT parse state across reads, so a `CSI` split over two of them is
     /// still recognised.
     hvp: HvpRewriter,
@@ -457,17 +453,17 @@ pub struct HostScreen {
 impl HostScreen {
     pub fn new(rows: u16, cols: u16) -> Result<Self, ScreenError> {
         validate_dimensions(rows, cols)?;
-        let parser = vt100::Parser::new_with_callbacks(
+        let mut parser = vt100::Parser::new_with_callbacks(
             rows,
             cols,
             PARSER_SCROLLBACK,
             PaneCallbacks::default(),
         );
+        parser.screen_mut().record_scrolled_rows(SCROLLBACK_LINES);
         let snapshot = snapshot_payload(parser.screen())?;
         Ok(Self {
             parser,
             history: VecDeque::new(),
-            staged: Vec::new(),
             previous: vt100::Parser::new(rows, cols, 0),
             current: ScreenFrame {
                 sequence: 1,
@@ -479,14 +475,12 @@ impl HostScreen {
             },
             kitty_keyboard: KittyKeyboardTracker::default(),
             history_end: 0,
-            retained_scrollback: 0,
             hvp: HvpRewriter::default(),
             outer_reset: OuterResetRecognizer::default(),
         })
     }
 
     pub fn process_pty(&mut self, bytes: &[u8]) -> Result<ScreenFrame, ScreenError> {
-        let before_history = self.retained_scrollback;
         let was_alternate_screen = self.parser.screen().alternate_screen();
         let erased_outer = self.outer_reset.feed(bytes);
         // Both parsers see the same rewritten bytes, or the delta baseline would
@@ -494,12 +488,6 @@ impl HostScreen {
         let bytes = &*self.hvp.feed(bytes);
         self.kitty_keyboard.observe(bytes);
         self.ingest(bytes);
-        let after_history = self.retained_scrollback;
-        let appended = after_history.saturating_sub(before_history).max(
-            usize::from(before_history == SCROLLBACK_LINES && after_history == SCROLLBACK_LINES)
-                * bytes.iter().filter(|byte| **byte == b'\n').count(),
-        );
-        self.history_end = self.history_end.saturating_add(appended as u64);
         let sequence = self
             .current
             .sequence
@@ -557,10 +545,6 @@ impl HostScreen {
         self.parser.screen_mut().set_size(rows, cols);
         if let Some((text, pen)) = reflow {
             self.ingest(&reflow_payload(&text, rows, cols, &pen));
-            // Rows the replay pushed past the top are history now, and the monotonic
-            // end position has to count them or scrollback addressing drifts.
-            let (_, scrolled) = replay_extent(&text, rows, cols);
-            self.history_end = self.history_end.saturating_add(scrolled as u64);
         }
         // Replaying the batch keeps the baseline in step everywhere except here: `set_size`
         // reflows against the retained row buffer, which the scrollback-free baseline does
@@ -612,13 +596,9 @@ impl HostScreen {
         self.parser.callbacks().cursor_style
     }
 
-    /// Rows the parser is holding, tracked as output arrives.
-    ///
-    /// Callers used to read this by cloning the screen and clamping the offset, which
-    /// copies every retained row — milliseconds per call once history fills. The count
-    /// is already maintained by `process_pty`, so hand it over directly.
+    /// How many rows back this pane can be scrolled.
     pub fn retained_scrollback(&self) -> usize {
-        self.retained_scrollback
+        self.history.len()
     }
 
     /// Number of audible bells since the last call. An agent that rings when it finishes gives
@@ -632,7 +612,7 @@ impl HostScreen {
         if self.parser.screen().alternate_screen() {
             return (0, 0);
         }
-        let retained = self.retained_scrollback as u64;
+        let retained = self.history.len() as u64;
         let first = self.history_end.saturating_sub(retained);
         (self.history_end.saturating_sub(first), self.history_end)
     }
@@ -657,7 +637,6 @@ impl HostScreen {
         for line in self
             .history
             .iter()
-            .chain(self.staged.iter())
             .skip(first as usize)
             .take((last - first) as usize)
         {
@@ -683,10 +662,9 @@ impl HostScreen {
             return screen;
         }
         let (rows, cols) = self.parser.screen().size();
-        let scrollback = self.history.len() + self.staged.len();
+        let scrollback = self.history.len();
         let mut lines: Vec<&HistoryLine> = Vec::with_capacity(scrollback + usize::from(rows));
         lines.extend(self.history.iter());
-        lines.extend(self.staged.iter());
         let visible = self.visible_lines();
         lines.extend(visible.iter());
         let start = scrollback.saturating_sub(offset);
@@ -716,9 +694,8 @@ impl HostScreen {
     /// Scrollback plus the live rows, oldest first. What a frozen browse
     /// session scrolls through once the parser has let the older lines go.
     pub(crate) fn frozen_lines(&self) -> Vec<HistoryLine> {
-        let mut lines = Vec::with_capacity(self.history.len() + self.staged.len());
+        let mut lines = Vec::with_capacity(self.history.len());
         lines.extend(self.history.iter().cloned());
-        lines.extend(self.staged.iter().cloned());
         lines.extend(self.visible_lines());
         lines
     }
@@ -742,165 +719,25 @@ impl HostScreen {
     }
 }
 
-/// Feed `bytes` to the parser and remember every line it scrolls off.
-///
-/// Split into short pieces first. The parser only keeps [`PARSER_SCROLLBACK`]
-/// rows, so a single batch longer than that would scroll lines off that this
-/// had never stored. An alternate screen has no history of its own; its bytes
-/// are parsed and forgotten, and the primary history is left where it was.
-fn ingest(host: &mut HostScreen, bytes: &[u8]) {
-    if host.parser.screen().alternate_screen() {
-        host.parser.screen_mut().set_scrollback(0);
-        host.parser.process(bytes);
-        return;
-    }
-    let cols = usize::from(host.parser.screen().size().1).max(1);
-    // One line at a time once a newline shows up. A longer piece can scroll
-    // more rows off the parser's short buffer than this has stored, and one
-    // newline can scroll at most one row.
-    let max_newlines = 1;
-    let max_bytes = (PARSER_SCROLLBACK / 2).max(1) * cols;
-    let mut rest = bytes;
-    while !rest.is_empty() {
-        let mut end = rest.len();
-        let mut newlines = 0_usize;
-        for (index, byte) in rest.iter().enumerate() {
-            if *byte == b'\n' {
-                newlines += 1;
-                if newlines >= max_newlines {
-                    end = index + 1;
-                    break;
-                }
-            }
-            if index + 1 >= max_bytes {
-                end = index + 1;
-                break;
-            }
-        }
-        let chunk = &rest[..end];
-        rest = &rest[end..];
-        host.parser.screen_mut().set_scrollback(0);
-        host.parser.process(chunk);
-        if host.parser.screen().alternate_screen() {
-            // The offset now refers to the other grid. Syncing here would
-            // read that grid and throw away the primary history.
-            if !rest.is_empty() {
-                host.parser.process(rest);
-            }
-            return;
-        }
-        sync_history(host, newlines);
-    }
-}
-
 impl HostScreen {
+    /// Feed `bytes` to the parser and keep every line it scrolls off.
+    ///
+    /// In one piece however large: the parser hands over each row as it goes,
+    /// so none can be dropped between two reads. Parsing line by line to watch
+    /// for them cost more than the parsing did, and a pane running `yes` fell
+    /// minutes behind its own output.
     fn ingest(&mut self, bytes: &[u8]) {
-        ingest(self, bytes);
+        self.parser.screen_mut().set_scrollback(0);
+        self.parser.process(bytes);
+        let (scrolled, rows) = self.parser.screen_mut().take_scrolled_rows();
+        self.history_end = self.history_end.saturating_add(scrolled);
+        self.history.extend(
+            rows.into_iter()
+                .map(|(bytes, wrapped)| HistoryLine { bytes, wrapped }),
+        );
+        let excess = self.history.len().saturating_sub(SCROLLBACK_LINES);
+        self.history.drain(..excess);
     }
-}
-
-fn sync_history(host: &mut HostScreen, newlines: usize) {
-    let depth = scrollback_depth(host);
-    let before = host.staged.len();
-    if depth < PARSER_SCROLLBACK {
-        if depth < before {
-            host.staged = read_newest(host, depth);
-        } else if depth > before {
-            let added = read_newest(host, depth - before);
-            host.staged.extend(added);
-        }
-    } else if before < PARSER_SCROLLBACK {
-        // This chunk is the one that filled the parser's buffer. Re-read it
-        // and keep whatever prefix of the old mirror is no longer there.
-        let now = read_newest(host, depth);
-        remember_dropped(host, &now);
-        host.staged = now;
-    } else if newlines > 0 {
-        let newest = read_newest(host, newlines.min(depth));
-        let unchanged = host.staged.len() >= newest.len()
-            && host.staged[host.staged.len() - newest.len()..]
-                .iter()
-                .zip(&newest)
-                .all(|(left, right)| left == right);
-        if !unchanged {
-            let dropped = newlines.min(host.staged.len());
-            for line in host.staged.drain(..dropped) {
-                host.history.push_back(line);
-            }
-            host.staged.extend(newest);
-        }
-    } else {
-        let now = read_newest(host, depth);
-        if lines_dropped(&host.staged, &now) > 0 {
-            remember_dropped(host, &now);
-            host.staged = now;
-        }
-    }
-    if host.staged.len() > depth {
-        let extra = host.staged.len() - depth;
-        for line in host.staged.drain(..extra) {
-            host.history.push_back(line);
-        }
-    }
-    while host.history.len() + host.staged.len() > SCROLLBACK_LINES {
-        host.history.pop_front();
-    }
-    host.retained_scrollback = host.history.len() + host.staged.len();
-}
-
-fn remember_dropped(host: &mut HostScreen, now: &[HistoryLine]) {
-    let dropped = lines_dropped(&host.staged, now).min(host.staged.len());
-    for line in host.staged.drain(..dropped) {
-        host.history.push_back(line);
-    }
-}
-
-/// How many leading `old` lines are gone from `new`.
-///
-/// The parser drops from the front and appends at the back, so the longest
-/// suffix of `old` that is a prefix of `new` is the part still retained.
-fn lines_dropped(old: &[HistoryLine], new: &[HistoryLine]) -> usize {
-    if old.is_empty() {
-        return 0;
-    }
-    let max = old.len().min(new.len());
-    for overlap in (0..=max).rev() {
-        if old[old.len() - overlap..]
-            .iter()
-            .zip(&new[..overlap])
-            .all(|(left, right)| left == right)
-        {
-            return old.len() - overlap;
-        }
-    }
-    old.len()
-}
-
-fn scrollback_depth(host: &mut HostScreen) -> usize {
-    let screen = host.parser.screen_mut();
-    let restore = screen.scrollback();
-    screen.set_scrollback(PARSER_SCROLLBACK);
-    let depth = screen.scrollback();
-    screen.set_scrollback(restore);
-    depth
-}
-
-/// The newest `count` scrollback rows, oldest first.
-fn read_newest(host: &mut HostScreen, count: usize) -> Vec<HistoryLine> {
-    if count == 0 {
-        return Vec::new();
-    }
-    let screen = host.parser.screen_mut();
-    let cols = screen.size().1;
-    let mut lines = Vec::with_capacity(count);
-    for offset in (1..=count).rev() {
-        screen.set_scrollback(offset);
-        let bytes = screen.rows_formatted(0, cols).next().unwrap_or_default();
-        let wrapped = screen.row_wrapped(0);
-        lines.push(HistoryLine { bytes, wrapped });
-    }
-    screen.set_scrollback(0);
-    lines
 }
 
 /// A viewport of stored lines, for a browse offset the live parser no longer reaches.
@@ -2060,6 +1897,52 @@ mod tests {
         let mut gate = SyncGate::default();
         let now = Instant::now();
         assert_eq!(gate.feed(b"a\x1b[?2026lb", now), b"a\x1b[?2026lb");
+    }
+
+    /// Issue #169: output was parsed a line at a time so no row went unseen.
+    /// One read holding far more rows than the parser keeps has to leave the
+    /// same history as the same bytes arriving line by line.
+    #[test]
+    fn one_large_read_keeps_the_same_history_as_many_small_ones() {
+        let lines: Vec<String> = (0..500)
+            .map(|line| format!("line {line} {}\r\n", "x".repeat(line % 30)))
+            .collect();
+        let mut batched = HostScreen::new(4, 20).expect("screen");
+        batched
+            .process_pty(lines.concat().as_bytes())
+            .expect("one read");
+        let mut split = HostScreen::new(4, 20).expect("screen");
+        for line in &lines {
+            split.process_pty(line.as_bytes()).expect("one line");
+        }
+
+        assert!(batched.retained_scrollback() > 500);
+        assert_eq!(batched.history_metadata(), split.history_metadata());
+        assert!(batched.frozen_lines() == split.frozen_lines());
+    }
+
+    #[test]
+    fn history_stays_bounded_while_its_end_keeps_counting() {
+        let mut host = HostScreen::new(4, 20).expect("screen");
+        let lines = super::SCROLLBACK_LINES + 500;
+        host.process_pty("y\r\n".repeat(lines).as_bytes())
+            .expect("output");
+        assert_eq!(host.retained_scrollback(), super::SCROLLBACK_LINES);
+        // The cursor's own row and the two above it are still on screen.
+        assert_eq!(host.history_metadata().1, lines as u64 - 3);
+    }
+
+    #[test]
+    fn a_terminal_reset_keeps_recording_history() {
+        let mut host = HostScreen::new(2, 20).expect("screen");
+        host.process_pty(b"one\r\ntwo\r\nthree\x1bcfour\r\nfive\r\nsix")
+            .expect("output");
+        let history: Vec<_> = host
+            .frozen_lines()
+            .iter()
+            .map(|line| String::from_utf8_lossy(&line.bytes).into_owned())
+            .collect();
+        assert_eq!(history, ["one", "four", "five", "six"]);
     }
 
     #[test]
