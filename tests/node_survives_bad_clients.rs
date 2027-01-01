@@ -209,7 +209,7 @@ fn a_lost_accepted_client_stops_its_node() {
 #[test]
 fn a_client_slow_to_say_hello_is_still_let_in() {
     let fixture = Fixture::start("slow-hello");
-    let mut stream = UnixStream::connect(&fixture.socket).unwrap();
+    let mut stream = connect(&fixture.socket);
     let mut frame = serde_json::to_vec(&ClientMessage::Hello { cols: 80, rows: 24 }).unwrap();
     frame.push(b'\n');
     std::thread::sleep(Duration::from_millis(150));
@@ -343,8 +343,23 @@ fn a_store_in_another_home_does_not_sweep_a_live_nodes_socket() {
     assert!(fixture.running(), "and its node is still running");
 }
 
+/// Connect, allowing for a socket file that exists a moment before anything listens on it.
+///
+/// `bind` creates the file and `listen` comes after, so on a busy machine a client that
+/// waited for the file can still be refused.
+fn connect(socket: &std::path::Path) -> UnixStream {
+    let deadline = Instant::now() + READY_TIMEOUT;
+    loop {
+        match UnixStream::connect(socket) {
+            Ok(stream) => return stream,
+            Err(error) => assert!(Instant::now() < deadline, "node never listened: {error}"),
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 fn attach(socket: &std::path::Path) -> (UnixStream, BufReader<UnixStream>, u64) {
-    let mut stream = UnixStream::connect(socket).unwrap();
+    let mut stream = connect(socket);
     stream
         .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();
