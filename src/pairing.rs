@@ -234,37 +234,48 @@ pub const SHELL_ENTRY: &str = "shell";
 /// [`WorkPolicy::permits`] matches, and the entry a refusal tells you to add
 /// cannot drift apart — a policy you were told to add and that then does not
 /// match is worse than no policy at all.
+///
+/// Spaced with single spaces however it was typed, so `"hermes chat"` in
+/// quotes, `hermes chat` without them and `"hermes  chat "` are one entry.
+/// A blank command names nothing and comes back empty; it is not the shell,
+/// which has to be asked for by leaving the command off.
 pub fn work_entry(command: &[String]) -> String {
     if command.is_empty() {
         return String::from(SHELL_ENTRY);
     }
-    command.join(" ")
+    command
+        .iter()
+        .flat_map(|word| word.split_whitespace())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Whether a stored entry is the command `work_entry` wrote as `wanted`.
+fn same_entry(entry: &str, wanted: &str) -> bool {
+    entry.split_whitespace().eq(wanted.split_whitespace())
 }
 
 impl WorkPolicy {
     /// Add an entry, and say whether it was not already there.
     ///
-    /// Written through [`work_entry`] and compared the way [`Self::permits`]
-    /// compares, so `allow "claude  "` and `allow claude` are one entry.
+    /// Written and compared through [`work_entry`], so `allow "claude  "` and
+    /// `allow claude` are one entry. A blank command is never written.
     pub fn allow(&mut self, command: &[String]) -> bool {
-        if self.permits(command) {
+        let wanted = work_entry(command);
+        if wanted.is_empty() || self.allow.iter().any(|entry| same_entry(entry, &wanted)) {
             return false;
         }
-        self.allow.push(work_entry(command));
+        self.allow.push(wanted);
         true
     }
 
     /// Drop an entry, and say whether there was one.
+    ///
+    /// A blank command drops the blank entries an older p2pmux could store.
     pub fn deny(&mut self, command: &[String]) -> bool {
         let before = self.allow.len();
-        let words = if command.is_empty() {
-            vec![String::from(SHELL_ENTRY)]
-        } else {
-            command.to_vec()
-        };
-        self.allow.retain(|entry| {
-            entry.split_whitespace().collect::<Vec<_>>() != words.iter().collect::<Vec<_>>()
-        });
+        let wanted = work_entry(command);
+        self.allow.retain(|entry| !same_entry(entry, &wanted));
         before != self.allow.len()
     }
 
@@ -1602,6 +1613,36 @@ mod tests {
     /// The entry `p2pmux work allow` writes has to be the entry
     /// `work_decision` then reads. A grant that does not take is worse than no
     /// grant: the user is told they opened the gate and the gate stays shut.
+    #[test]
+    fn a_quoted_command_is_the_same_entry_as_an_unquoted_one() {
+        let quoted = vec![String::from("hermes  chat ")];
+        let plain = vec![String::from("hermes"), String::from("chat")];
+        let mut policy = super::WorkPolicy::default();
+
+        assert!(policy.allow(&quoted));
+        assert_eq!(policy.allow, ["hermes chat"]);
+        assert!(!policy.allow(&plain), "one grant, however it was typed");
+        assert!(policy.permits(&plain));
+        assert!(
+            !policy.permits(&quoted),
+            "a request for a program called `hermes  chat ` is a different program"
+        );
+        assert!(policy.deny(&quoted), "what allow wrote, deny removes");
+        assert!(policy.allow.is_empty());
+    }
+
+    #[test]
+    fn a_blank_command_is_never_stored_and_an_old_one_can_be_removed() {
+        let blank = vec![String::new()];
+        let mut policy = super::WorkPolicy::default();
+        assert!(!policy.allow(&blank));
+        assert!(policy.allow.is_empty());
+
+        policy.allow = vec![String::new(), String::from("claude"), String::from(" ")];
+        assert!(policy.deny(&blank));
+        assert_eq!(policy.allow, ["claude"]);
+    }
+
     #[test]
     fn what_allow_writes_is_what_the_decision_reads() {
         let mut pairing = Pairing {
