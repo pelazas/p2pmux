@@ -1320,7 +1320,20 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
         Some(Command::Unpair { name }) => {
             let mut pairing = crate::pairing::load()?;
             if !pairing.forget(&name) {
-                return Err(CliError("no paired machine with that name").into());
+                let names = pairing
+                    .machines
+                    .iter()
+                    .map(|machine| machine.name.as_str())
+                    .collect::<Vec<_>>();
+                return Err(io::Error::other(if names.is_empty() {
+                    String::from("no machines are paired with this one")
+                } else {
+                    format!(
+                        "no paired machine named {name}; paired: {}",
+                        names.join(", ")
+                    )
+                })
+                .into());
             }
             crate::pairing::save(&pairing)?;
             println!("unpaired: {name}");
@@ -1823,12 +1836,10 @@ fn print_machines() -> Result<(), Box<dyn Error>> {
     let rows = machine_rows()?;
     let pairing = crate::pairing::load()?;
     let (fleet, guests): (Vec<_>, Vec<_>) = rows.iter().partition(|row| row.owned);
-    println!(
-        "{:<12} {:<8} {:<14} RUNNING",
-        "NAME", "STATUS", "ACCEPTS WORK"
-    );
+    let name_width = crate::tui::machine_name_width(&rows, None);
+    println!("{}", crate::tui::machine_heading(name_width));
     for row in &fleet {
-        println!("{}", crate::tui::machine_line(row, None));
+        println!("{}", crate::tui::machine_line(row, name_width, None));
     }
     // Under their own heading, never in the fleet table. Someone collaborating
     // on this session from their own laptop is not compute you own, and a list
@@ -1838,7 +1849,7 @@ fn print_machines() -> Result<(), Box<dyn Error>> {
         println!();
         println!("IN THIS SESSION, NOT YOURS");
         for row in &guests {
-            println!("{}", crate::tui::machine_line(row, None));
+            println!("{}", crate::tui::machine_line(row, name_width, None));
         }
     }
     if fleet.len() < 2 {
