@@ -160,6 +160,10 @@ pub struct SharedLayoutRuntime {
     /// cannot tell that from every member leaving at once, and both are the same state --
     /// this node is alone and the session may have moved on without it.
     pub(in crate::tui) coordinator_lost_at: Option<Instant>,
+    /// The name of a coordinator that left on purpose, until somebody replaces it.
+    pub(in crate::tui) coordinator_left: Option<String>,
+    /// Why there is no session left to be in, once that is so.
+    pub(in crate::tui) ended: Option<String>,
     pub(in crate::tui) grace: Duration,
     /// The endpoint's accept loop, which serves joins on a coordinator and pane
     /// subscriptions on a member. Held here because a promotion has to swap it.
@@ -336,6 +340,8 @@ impl SharedLayoutRuntime {
             seen_agent_generations: BTreeMap::new(),
             presence: Vec::new(),
             coordinator_lost_at: None,
+            coordinator_left: None,
+            ended: None,
             grace: crate::failover::configured_grace(),
             accept_task: None,
             rejoin_tx,
@@ -492,7 +498,17 @@ impl SharedLayoutRuntime {
             .is_none_or(|pane| !pane.exited && (!pane.locked || pane.host_peer_id == peer_id))
     }
 
+    /// Why this session is over, when somebody else ended it.
+    pub(crate) fn ended(&self) -> Option<&str> {
+        self.ended.as_deref()
+    }
+
     pub(in crate::tui) fn shutdown(mut self) {
+        // First, while the links are up: a member that hears nothing waits out
+        // the grace window for a machine that is not coming back.
+        if let SharedControl::Host(host) = &self.control {
+            host.announce_departure();
+        }
         if let Some(task) = self.accept_task.take() {
             task.abort();
         }
@@ -1326,6 +1342,64 @@ mod tests {
         assert_eq!(runtime.tui.snapshot().panes.len(), 1);
         drop(runtime);
         fs::remove_dir(&directory).expect("remove temporary directory");
+    }
+
+    /// Issue #178: a guest waited five minutes to take over a session that had been ended.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_coordinator_that_ends_its_session_says_so_to_its_members() {
+        for lost in [false, true] {
+            let host = SharedLayoutHost::with_display_name(
+                HostSession::from_transport(loopback_transport().await).expect("host session"),
+                String::from("box"),
+                1,
+                1,
+            )
+            .expect("shared host");
+            let dispatcher = host
+                .incoming_dispatcher(host.pane_server())
+                .expect("single dispatcher");
+            let dispatcher = tokio::spawn(async move { dispatcher.accept_loop().await });
+            let mut member =
+                crate::session::join_layout(loopback_transport().await, host.ticket().clone())
+                    .await
+                    .expect("member joins");
+            let LayoutControlEvent::Snapshot(snapshot) =
+                member.events.recv().await.expect("snapshot")
+            else {
+                panic!("member must receive snapshot first");
+            };
+            let session_id = host.ticket().session_id().to_vec();
+            let panes = member.pane_server(session_id.clone()).expect("pane server");
+            let mut runtime = SharedLayoutRuntime::member_from_state(
+                member,
+                panes,
+                session_id,
+                snapshot.state.expect("state"),
+                tokio::runtime::Handle::current(),
+            )
+            .expect("member runtime");
+
+            if lost {
+                host.disconnect_peers();
+            } else {
+                host.announce_departure();
+            }
+            for _ in 0..200 {
+                runtime.drain().expect("drain");
+                if runtime.coordinator_lost_at.is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert!(runtime.coordinator_lost_at.is_some());
+            if lost {
+                assert_eq!(runtime.ended(), None, "one that went quiet may be back");
+                assert!(runtime.status().starts_with("coordinator unreachable"));
+            } else {
+                assert_eq!(runtime.ended(), Some("box ended the session"));
+            }
+            dispatcher.abort();
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -185,13 +185,18 @@ closed for a minute, keeps the role, and one peer reattaching cancels the clock.
 that comes back after the grace window rejoins as an ordinary member; it does not reclaim the
 role.
 
+That is for a coordinator that went quiet. One that ends its session with `Ctrl+Q` then `k`, or
+`p2pmux kill`, says so. If nobody else hosts a pane the session is over, and every guest is told who
+ended it and returned to their shell. Otherwise the earliest-joined survivor takes over at once, and
+the panes that ran on the departed machine go with it.
+
 Two consequences worth knowing before you need them:
 
 - The join code changes. The old code is sealed under a secret only the session's creator holds,
   so the successor mints a fresh ticket and a fresh code. An invite already pasted into a chat
   stops working. Press `Ctrl+S` on the new coordinator for the current one.
-- The departed machine's panes stay put as unavailable placeholders. They are not reaped on
-  a timer, because removing them would rearrange the grid under people mid-sentence.
+- The panes of a machine that went quiet stay put as unavailable placeholders. They are not reaped
+  on a timer, because removing them would rearrange the grid under people mid-sentence.
 
 `P2PMUX_FAILOVER_GRACE_SECS` overrides the five-minute window for a session, which is mostly of
 interest to the end-to-end tests.
@@ -199,7 +204,7 @@ interest to the end-to-end tests.
 ### When the session itself ends
 
 A session that stops while you are in it drops you back to your shell with `p2pmux node ended`,
-followed by whatever the node had to say for itself. The node has no terminal of its own, so it
+followed by whatever the node had to say for itself, such as `box ended the session`. The node has no terminal of its own, so it
 keeps a log beside its socket: `/tmp/p2pmux-$(id -u)/<id>.log` on macOS and `$XDG_RUNTIME_DIR`
 otherwise. That is where a longer story is. A session you end yourself takes the log with
 it; one that ended on its own leaves it for you.

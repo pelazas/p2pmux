@@ -1284,6 +1284,14 @@ fn run_socket_loop(
             node.release_all_local_control()
                 .map_err(|error| io::Error::other(error.to_string()))?;
         }
+        if let Some(reason) = node.runtime.ended() {
+            // Before the socket closes, which is when the client goes looking
+            // for a reason.
+            if client.is_some() {
+                let _ = fs::write(descriptor.socket_path.with_extension("error"), reason);
+            }
+            shutdown = true;
+        }
         if shutdown {
             return Ok(());
         }

@@ -2684,6 +2684,8 @@ pub enum LayoutControlEvent {
         ticket: String,
     },
     Disconnected,
+    /// The coordinator said it is leaving, rather than going quiet.
+    CoordinatorLeft,
 }
 
 /// Applies authoritative control-plane layout state to a member's local pane registry before the
@@ -2707,7 +2709,8 @@ impl PaneLayoutReconciler {
             | LayoutControlEvent::Presence(_)
             | LayoutControlEvent::Reservation(_)
             | LayoutControlEvent::Reject(_)
-            | LayoutControlEvent::Disconnected => None,
+            | LayoutControlEvent::Disconnected
+            | LayoutControlEvent::CoordinatorLeft => None,
         };
         match state {
             Some(state) => self.panes.replace_roster_from_layout(state),
@@ -3286,6 +3289,30 @@ impl SharedLayoutHost {
         for (_, peer) in peers {
             peer.shutdown();
         }
+    }
+
+    /// Tell every member this coordinator is going away on purpose.
+    pub fn announce_departure(&self) {
+        let peers = match self.peers.lock() {
+            Ok(mut peers) => std::mem::take(&mut *peers),
+            Err(_) => return,
+        };
+        for peer in peers.into_values() {
+            if let Some(connection) = &peer.connection {
+                connection.close(COORDINATOR_LEFT, b"coordinator left");
+            }
+            peer.shutdown();
+        }
+    }
+
+    /// Take a member that left, and the panes that went with it, out of the layout.
+    pub fn remove_departed(&self, peer_id: &[u8]) {
+        let departure = (
+            Arc::clone(&self.coordinator),
+            self.host.ticket().endpoint_addr().id.as_bytes().to_vec(),
+            self.pane_server.clone(),
+        );
+        disconnect_or_remove(&self.peers, Some(&departure), peer_id);
     }
 
     pub fn address_ready(&self) -> bool {
@@ -4245,6 +4272,20 @@ fn disconnect_or_remove(
     }
 }
 
+/// How a coordinator closes its control connections when it is ending its session on
+/// purpose, as opposed to being lost.
+///
+/// A close code rather than a message: an older peer drops the connection on a message it
+/// does not know, and reads any close code as the ordinary disconnect it always was.
+const COORDINATOR_LEFT: VarInt = VarInt::from_u32(1);
+
+fn coordinator_left(connection: &Connection) -> bool {
+    matches!(
+        connection.close_reason(),
+        Some(ConnectionError::ApplicationClosed(close)) if close.error_code == COORDINATOR_LEFT
+    )
+}
+
 /// Join a coordinator and establish the persistent member-to-coordinator layout stream.
 pub async fn join_layout(
     transport: Transport,
@@ -4301,6 +4342,7 @@ pub async fn join_layout_with_display_name_and_timeout(
                 events_tx,
                 coordinator_peer_id.clone(),
                 Arc::clone(&verifier),
+                connection.clone(),
             )),
             tokio::spawn(layout_member_writer_task(
                 writer,
@@ -4512,6 +4554,7 @@ async fn layout_member_reader_task(
     events_tx: mpsc::Sender<LayoutControlEvent>,
     coordinator_peer_id: Vec<u8>,
     verifier: Arc<Mutex<LedgerVerifier>>,
+    connection: Connection,
 ) {
     while let Ok(Some(envelope)) = reader.read_next().await {
         if envelope.sender_peer_id != coordinator_peer_id {
@@ -4568,7 +4611,12 @@ async fn layout_member_reader_task(
             return;
         }
     }
-    let _ = events_tx.send(LayoutControlEvent::Disconnected).await;
+    let ended = if coordinator_left(&connection) {
+        LayoutControlEvent::CoordinatorLeft
+    } else {
+        LayoutControlEvent::Disconnected
+    };
+    let _ = events_tx.send(ended).await;
 }
 
 #[allow(clippy::too_many_arguments)]

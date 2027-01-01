@@ -27,7 +27,7 @@ use crate::{
     layout::Member,
     session::{SessionError, SharedLayoutHost, SharedLayoutMember, join_layout_with_display_name},
     ticket::JoinTicket,
-    tui::pane::control::SharedControl,
+    tui::{member_label, pane::control::SharedControl, text::sanitize_single_line},
 };
 
 use super::{PublishedInvite, SharedLayoutRuntime};
@@ -44,6 +44,10 @@ const REJOIN_RETRY: std::time::Duration = std::time::Duration::from_secs(2);
 /// Generous enough for a relayed handshake between continents, short enough that a peer
 /// which is simply gone does not hold the queue.
 const ATTACH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long the rest of the room leaves the first in line to take over from a coordinator
+/// that left on purpose. The first in line does not wait at all.
+const HANDOVER_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The outcome of one attempt to attach to a coordinator, delivered back to the loop.
 pub(in crate::tui) struct Rejoin {
@@ -73,6 +77,40 @@ impl SharedLayoutRuntime {
                 "coordinator unreachable; panes still live, structure frozen"
             }
         });
+    }
+
+    /// The coordinator ended its session on purpose.
+    ///
+    /// Issue #178: this used to look exactly like a dropped network, so a guest counted down
+    /// to a takeover of a session whose only panes had just been closed.
+    pub(in crate::tui) fn note_coordinator_left(&mut self) {
+        let SharedControl::Member(member) = &self.control else {
+            return;
+        };
+        let coordinator = &member.coordinator_peer_id;
+        let layout = self.tui.snapshot();
+        let name = sanitize_single_line(&member_label(coordinator, &layout.members));
+        if layout
+            .panes
+            .values()
+            .all(|pane| pane.host_peer_id == *coordinator)
+        {
+            self.ended = Some(format!("{name} ended the session"));
+        }
+        self.status = format!("{name} left the session; handing it over");
+        self.coordinator_left = Some(name);
+        self.coordinator_lost_at = Some(Instant::now());
+    }
+
+    /// How long this member waits before its own place in the queue counts.
+    fn grace_for(&self, election: &Election) -> std::time::Duration {
+        if self.coordinator_left.is_none() {
+            self.grace
+        } else if election.rank(&self.control.peer_id()) == Some(0) {
+            std::time::Duration::ZERO
+        } else {
+            self.grace.min(HANDOVER_GRACE)
+        }
     }
 
     /// Whether layout edits should be refused right now.
@@ -148,8 +186,12 @@ impl SharedLayoutRuntime {
         let Some(election) = self.election() else {
             return Ok(changed);
         };
+        if self.ended.is_some() {
+            return Ok(changed);
+        }
         let elapsed = Instant::now().duration_since(lost_at);
-        match election.role_after(Some(elapsed), self.grace) {
+        let grace = self.grace_for(&election);
+        match election.role_after(Some(elapsed), grace) {
             Role::Following => {}
             Role::Waiting => {
                 // Dial while waiting rather than after it. The coordinator may simply have
@@ -159,11 +201,14 @@ impl SharedLayoutRuntime {
                 // Say how long the freeze lasts. "Structure is frozen" with no end in sight
                 // reads as a broken session; "frozen for another two minutes" reads as a
                 // session waiting for somebody's laptop to come back, which is what it is.
-                if let Some(delay) = election.delay_for(&self.control.peer_id(), self.grace) {
+                if let Some(delay) = election.delay_for(&self.control.peer_id(), grace) {
                     let remaining = delay.saturating_sub(elapsed).as_secs();
-                    let notice = format!(
-                        "coordinator unreachable; taking over in {remaining}s if it stays away"
-                    );
+                    let notice = match &self.coordinator_left {
+                        Some(name) => format!("{name} left the session; handing it over"),
+                        None => format!(
+                            "coordinator unreachable; taking over in {remaining}s if it stays away"
+                        ),
+                    };
                     if self.status != notice {
                         self.status = notice;
                         changed = true;
@@ -222,12 +267,23 @@ impl SharedLayoutRuntime {
             join_code: None,
         });
         self.swap_accept_loop(true);
+        let left = self.coordinator_left.take();
         if let SharedControl::Host(host) = &self.control
-            && let Err(error) = host.announce_takeover(replaced)
+            && let Err(error) = host.announce_takeover(replaced.clone())
         {
             self.status = format!("took over the session, but could not record it: {error}");
         } else {
-            self.status = String::from("coordinator left; this session is now coordinated here");
+            self.status = format!(
+                "{} left; this session is now coordinated here",
+                left.as_deref().unwrap_or("coordinator")
+            );
+        }
+        // Its shells ended with it, as any other member's do when it leaves. One that merely
+        // went quiet keeps its place, because it may be back.
+        if left.is_some()
+            && let SharedControl::Host(host) = &self.control
+        {
+            host.remove_departed(&replaced);
         }
         self.coordinator_lost_at = None;
         self.rejoin_deadline = None;
@@ -397,8 +453,12 @@ impl SharedLayoutRuntime {
         self.rejoin_deadline = Some(now + REJOIN_RETRY);
         let me = self.control.peer_id();
         // The coordinator first: the ordinary case is that it is simply still there and this
-        // member's connection to it is what broke.
-        let targets = std::iter::once(election.coordinator().to_vec())
+        // member's connection to it is what broke. One that said goodbye is not there.
+        let targets = self
+            .coordinator_left
+            .is_none()
+            .then(|| election.coordinator().to_vec())
+            .into_iter()
             .chain(election.candidates().map(<[u8]>::to_vec))
             .filter(|peer| *peer != me)
             .collect::<Vec<_>>();
@@ -472,6 +532,7 @@ impl SharedLayoutRuntime {
                 }
             }
             self.coordinator_lost_at = None;
+            self.coordinator_left = None;
             self.rejoin_deadline = None;
             // Presence and agent rosters are relayed by the coordinator and cached there, so
             // a new one starts out knowing nothing about anybody. Clearing what this member
