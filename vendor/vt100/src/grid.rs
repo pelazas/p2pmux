@@ -13,6 +13,21 @@ pub struct Grid {
     scrollback: std::collections::VecDeque<crate::row::Row>,
     scrollback_len: usize,
     scrollback_offset: usize,
+    scrolled: Option<Scrolled>,
+}
+
+/// Rows that have scrolled off the top since they were last taken, as the
+/// bytes that redraw each one.
+///
+/// `scrollback` keeps whole rows, a cell for every column, and drops the oldest
+/// past its limit. An embedder that wants a long history in a smaller form has
+/// to see every row once, and reading it back out of `scrollback` means parsing
+/// in pieces small enough that none is dropped unseen.
+#[derive(Clone, Debug)]
+struct Scrolled {
+    limit: usize,
+    total: u64,
+    rows: std::collections::VecDeque<(Vec<u8>, bool)>,
 }
 
 impl Grid {
@@ -29,7 +44,30 @@ impl Grid {
             scrollback: std::collections::VecDeque::new(),
             scrollback_len,
             scrollback_offset: 0,
+            scrolled: None,
         }
+    }
+
+    /// Keep the newest `limit` rows that scroll off, for `take_scrolled`.
+    pub fn record_scrolled(&mut self, limit: usize) {
+        self.scrolled = Some(Scrolled {
+            limit,
+            total: 0,
+            rows: std::collections::VecDeque::new(),
+        });
+    }
+
+    /// How many rows scrolled off since the last call, and the newest of them,
+    /// oldest first.
+    pub fn take_scrolled(&mut self) -> (u64, std::collections::VecDeque<(Vec<u8>, bool)>) {
+        self.scrolled.as_mut().map_or_else(Default::default, |s| {
+            (std::mem::take(&mut s.total), std::mem::take(&mut s.rows))
+        })
+    }
+
+    /// Carry an unread recording over to a grid that replaces this one.
+    pub fn move_scrolled_to(&mut self, other: &mut Self) {
+        other.scrolled = self.scrolled.take();
     }
 
     pub fn allocate_rows(&mut self) {
@@ -522,6 +560,23 @@ impl Grid {
                 .insert(usize::from(self.scroll_bottom) + 1, self.new_row());
             let removed = self.rows.remove(usize::from(self.scroll_top));
             if self.scrollback_len > 0 && !self.scroll_region_active() {
+                if let Some(scrolled) = &mut self.scrolled {
+                    let mut bytes = vec![];
+                    removed.write_contents_formatted(
+                        &mut bytes,
+                        0,
+                        removed.cols(),
+                        0,
+                        false,
+                        None,
+                        None,
+                    );
+                    scrolled.total += 1;
+                    scrolled.rows.push_back((bytes, removed.wrapped()));
+                    if scrolled.rows.len() > scrolled.limit {
+                        scrolled.rows.pop_front();
+                    }
+                }
                 self.scrollback.push_back(removed);
                 while self.scrollback.len() > self.scrollback_len {
                     self.scrollback.pop_front();

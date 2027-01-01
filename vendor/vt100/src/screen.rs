@@ -112,6 +112,20 @@ impl Screen {
         self.grid_mut().set_scrollback(rows);
     }
 
+    /// Record every row that scrolls off the main screen from here on, keeping
+    /// the newest `limit` until [`take_scrolled_rows`](Self::take_scrolled_rows)
+    /// is called. The alternate screen has no scrollback and records nothing.
+    pub fn record_scrolled_rows(&mut self, limit: usize) {
+        self.grid.record_scrolled(limit);
+    }
+
+    /// How many rows have scrolled off the main screen since the last call, and
+    /// the newest of them, oldest first: the bytes that redraw the row, and
+    /// whether it wrapped into the next one.
+    pub fn take_scrolled_rows(&mut self) -> (u64, std::collections::VecDeque<(Vec<u8>, bool)>) {
+        self.grid.take_scrolled()
+    }
+
     /// Returns the current position in the scrollback.
     ///
     /// This position indicates the offset from the top of the screen, and is
@@ -957,7 +971,9 @@ impl Screen {
 
     // ESC c
     pub(crate) fn ris(&mut self) {
-        *self = Self::new(self.grid.size(), self.grid.scrollback_len());
+        let mut fresh = Self::new(self.grid.size(), self.grid.scrollback_len());
+        self.grid.move_scrolled_to(&mut fresh.grid);
+        *self = fresh;
     }
 
     // csi codes
