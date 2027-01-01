@@ -11,6 +11,37 @@ enrolment token — and a peer on the wrong side of it is refused rather than ha
 v0.1.10 that refusal says so in as many words, naming both protocol numbers and which machine is the
 old one; older peers still report it as a host they could not reach.
 
+## Unreleased
+
+Fixes from the daily runs. No protocol change.
+
+**Sessions**
+
+- A coordinator that ends its session on purpose says so. Guests are told who ended it, or take
+  over at once if they host panes, instead of counting down to a takeover (#178).
+- A locked session lets a member back in after its p2pmux restarts (#175).
+- `p2pmux attach` with no name picks the newest session nobody is attached to (#177).
+- `p2pmux create` refuses a name that is already running (#150).
+- A terminal too small for the layout no longer ends the node and everything in it (#161).
+
+**Panes**
+
+- A zoomed pane gives its program the whole area while nobody else is looking at that tab (#225).
+- A large paste into someone else's pane arrives whole (#153).
+- A pane flooding output catches up instead of falling minutes behind (#169).
+- Typing into a pane somebody else holds says who has it (#164).
+- Esc straight after a split closes the mode instead of reaching the new shell (#162).
+- Reaching the pane, depth or tab limit says which limit and what to do (#170).
+
+**Everything else**
+
+- The terminal is restored when p2pmux is stopped by a signal (#172).
+- A typo in `config.toml` is reported, with the key it probably meant (#163).
+- `p2pmux work` treats a quoted and an unquoted command as the same entry, and refuses a blank one
+  (#148, #157).
+- The tab bar stops counting links to members who detached (#165).
+- A long `p2pmux ctl send` no longer loses a message that arrives in two parts.
+
 ## v0.1.17 — 2026-09-18
 
 The inbox grows a pane grid, setup drops a ctl skill, and no protocol change: the wire pin stays
