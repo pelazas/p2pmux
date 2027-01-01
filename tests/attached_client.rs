@@ -10,7 +10,11 @@ use std::{
     os::unix::net::UnixListener,
     path::{Path, PathBuf},
     process::Command,
-    sync::mpsc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -76,7 +80,9 @@ fn stand_in_session(home: &Path, name: &str, created_at: u64, answer: &'static s
 /// The shipped binary running on a terminal of its own.
 struct OnATerminal {
     child: Box<dyn Child + Send + Sync>,
-    _master: Box<dyn MasterPty + Send>,
+    master: Box<dyn MasterPty + Send>,
+    closed: Arc<AtomicBool>,
+    reader: thread::JoinHandle<()>,
     output: mpsc::Receiver<Vec<u8>>,
     seen: String,
 }
@@ -107,9 +113,27 @@ impl OnATerminal {
         drop(pty.slave);
         let (chunks, output) = mpsc::channel();
         let mut reader = pty.master.try_clone_reader().expect("reader");
-        thread::spawn(move || {
+        let closed = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&closed);
+        let fd = pty.master.as_raw_fd().expect("master fd");
+        let reader = thread::spawn(move || {
             let mut buffer = [0_u8; 4096];
-            while let Ok(count) = reader.read(&mut buffer) {
+            // Waits in slices, because a thread blocked in a read would hold the
+            // terminal open after `close`.
+            while !stop.load(Ordering::Acquire) {
+                let mut ready = libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: one valid `pollfd`, and `close` keeps `fd` open until
+                // this thread has ended.
+                if unsafe { libc::poll(&mut ready, 1, 50) } == 0 {
+                    continue;
+                }
+                let Ok(count) = reader.read(&mut buffer) else {
+                    break;
+                };
                 if count == 0 || chunks.send(buffer[..count].to_vec()).is_err() {
                     break;
                 }
@@ -117,7 +141,9 @@ impl OnATerminal {
         });
         Self {
             child,
-            _master: pty.master,
+            master: pty.master,
+            closed,
+            reader,
             output,
             seen: String::new(),
         }
@@ -147,6 +173,40 @@ impl OnATerminal {
             .expect("kill");
         assert!(sent.success());
     }
+}
+
+/// Closing the window takes the terminal away as well as sending the hangup. The
+/// keyboard thread then never returned, and waiting for it left p2pmux running
+/// at a full core with nobody to see it.
+#[test]
+fn closing_the_terminal_ends_the_client() {
+    let home = temporary_home("gone");
+    stand_in_session(&home, "quiet", 1, ACCEPTS);
+    let mut client = OnATerminal::run(&home, &["attach", "quiet"]);
+    client.wait_for(ENTER_ALTERNATE_SCREEN);
+    // The keyboard thread starts after that, and only hangs if it is already
+    // waiting for a key when the terminal goes.
+    thread::sleep(Duration::from_secs(1));
+    let OnATerminal {
+        mut child,
+        master,
+        closed,
+        reader,
+        ..
+    } = client;
+    closed.store(true, Ordering::Release);
+    reader.join().expect("reader");
+    drop(master);
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while child.try_wait().expect("wait").is_none() {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            panic!("still running after its terminal closed");
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let _ = fs::remove_dir_all(&home);
 }
 
 fn a_signal_restores_the_terminal(signal: &str, number: u32) {

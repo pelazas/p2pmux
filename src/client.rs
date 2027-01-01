@@ -45,6 +45,9 @@ const DETACH_ACK_TIMEOUT: Duration = Duration::from_millis(500);
 /// How long the client sleeps when nothing on screen is moving. Keys still
 /// arrive immediately: the terminal thread is blocked in `poll`, not on this.
 const IDLE_WAIT: Duration = Duration::from_millis(500);
+/// How long the keyboard thread gets to notice it was told to stop. It looks
+/// once per `IDLE_WAIT`, so a working terminal never uses all of this.
+const TERMINAL_READER_GRACE: Duration = Duration::from_millis(1500);
 const EARLY_INPUT_CAPACITY: usize = 4096;
 
 enum EarlyInput {
@@ -1262,7 +1265,12 @@ pub fn run_on(
     }
     let _ = stream.shutdown(Shutdown::Both);
     terminal_stop.store(true, Ordering::Release);
-    let _ = terminal_thread.join();
+    // Not joined outright: once the terminal is gone every read comes back empty
+    // and crossterm retries inside `poll` forever, so the thread never returns.
+    let give_up = Instant::now() + TERMINAL_READER_GRACE;
+    while !terminal_thread.is_finished() && Instant::now() < give_up {
+        thread::sleep(Duration::from_millis(5));
+    }
     let _ = reader_thread.join();
     if let Some(signal) = stop_signals.received() {
         // A hangup means the terminal itself may be gone, so this may fail.
