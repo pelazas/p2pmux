@@ -262,3 +262,41 @@ fn unread_output_makes_the_program_wait_instead_of_piling_up() {
     );
     let _ = fs::remove_file(&done);
 }
+
+/// Issue #224: a terminal stops taking input once about a kilobyte waits unread, and the node
+/// waited with it, so one busy program froze every pane in the session.
+#[test]
+fn a_program_that_is_not_reading_does_not_block_whoever_types_into_it() {
+    const SENT: usize = 200_000;
+    const READ: usize = 40_000;
+    let mut command = CommandBuilder::new("/bin/sh");
+    command.args([
+        "-c",
+        &format!("stty raw -echo; echo ready; sleep 2; head -c {READ} >/dev/null"),
+    ]);
+    let mut host = PtyHost::spawn(command, PtySize::default()).expect("spawn");
+    read_until(&mut host, "ready");
+
+    let started = Instant::now();
+    host.write_input(&vec![b'w'; SENT]).expect("queued");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "typing waited {:?} for a program that was not reading",
+        started.elapsed()
+    );
+
+    // It reads some of it and ends, and how much it took can still be told.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !host.input_progress().failed {
+        assert!(Instant::now() < deadline, "{:?}", host.input_progress());
+        let _ = host.try_read_output();
+        let _ = host.try_wait();
+        thread::sleep(Duration::from_millis(5));
+    }
+    let progress = host.input_progress();
+    assert_eq!(progress.queued, SENT as u64);
+    assert!(
+        (READ as u64 - 1024..SENT as u64).contains(&progress.written),
+        "{progress:?}"
+    );
+}

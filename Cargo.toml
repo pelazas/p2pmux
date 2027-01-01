@@ -28,6 +28,7 @@ clap = { version = "4.5", features = ["derive"] }
 clap_complete = { version = "4.5", features = ["unstable-dynamic"] }
 clap_mangen = "0.2"
 crossterm = "0.29"
+filedescriptor = "0.8.3"
 getrandom = "0.3"
 iroh = "1.0.3"
 libc = "0.2"

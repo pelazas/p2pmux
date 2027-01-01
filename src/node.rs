@@ -797,9 +797,7 @@ fn run_socket_loop(
                             Ok(_) => {
                                 let _ = ctl::write_json(
                                     reader.get_mut(),
-                                    &CtlToClient::Error {
-                                        message: String::from("ctl hello is required first"),
-                                    },
+                                    &CtlToClient::error("ctl hello is required first"),
                                 );
                             }
                             Err(_) => match serde_json::from_str::<ClientMessage>(&line) {
@@ -1509,6 +1507,7 @@ struct CtlClient {
     seen_events: BTreeSet<(String, String)>,
     spawn_wait: Option<u64>,
     spawn_retry: Option<(String, Vec<String>, bool)>,
+    sending: Option<ctl::CtlSending>,
 }
 
 fn accept_ctl_hello(mut reader: BufReader<UnixStream>, pin: u32, clients: &mut Vec<CtlClient>) {
@@ -1525,9 +1524,7 @@ fn accept_ctl_hello(mut reader: BufReader<UnixStream>, pin: u32, clients: &mut V
     if clients.len() >= MAX_CTL_CLIENTS {
         let _ = ctl::write_json(
             reader.get_mut(),
-            &CtlToClient::Error {
-                message: String::from("too many ctl clients"),
-            },
+            &CtlToClient::error("too many ctl clients"),
         );
         return;
     }
@@ -1551,6 +1548,7 @@ fn accept_ctl_hello(mut reader: BufReader<UnixStream>, pin: u32, clients: &mut V
         seen_events: BTreeSet::new(),
         spawn_wait: None,
         spawn_retry: None,
+        sending: None,
     });
 }
 
@@ -1577,7 +1575,7 @@ fn poll_one_ctl(client: &mut CtlClient, node: &mut SharedLayoutNode) -> io::Resu
             Ok(false) => {}
             Err(message) => {
                 client.spawn_retry = None;
-                ctl::write_json(client.reader.get_mut(), &CtlToClient::Error { message })?;
+                ctl::write_json(client.reader.get_mut(), &CtlToClient::error(message))?;
                 return Ok(true);
             }
         }
@@ -1590,10 +1588,28 @@ fn poll_one_ctl(client: &mut CtlClient, node: &mut SharedLayoutNode) -> io::Resu
             Ok(pane_id) => {
                 ctl::write_json(client.reader.get_mut(), &ctl_spawned(node, pane_id, false))?
             }
-            Err(message) => {
-                ctl::write_json(client.reader.get_mut(), &CtlToClient::Error { message })?
-            }
+            Err(message) => ctl::write_json(client.reader.get_mut(), &CtlToClient::error(message))?,
         }
+        return Ok(true);
+    }
+    // Nothing else is read from this client until its send is over, which is what keeps a long
+    // one from being queued faster than the pane takes it.
+    if let Some(sending) = client.sending.as_mut() {
+        let Some(result) = node.runtime.ctl_send_progress(sending, Instant::now()) else {
+            return Ok(false);
+        };
+        let pane_id = sending.pane_id;
+        client.sending = None;
+        ctl::write_json(
+            client.reader.get_mut(),
+            &match result {
+                Ok(()) => CtlToClient::Sent { pane_id },
+                Err((message, delivered)) => CtlToClient::Error {
+                    message,
+                    delivered: Some(delivered),
+                },
+            },
+        )?;
         return Ok(true);
     }
     if client.events {
@@ -1603,9 +1619,7 @@ fn poll_one_ctl(client: &mut CtlClient, node: &mut SharedLayoutNode) -> io::Resu
         Ok(Some(CtlFromClient::CtlHello { .. })) => {
             ctl::write_json(
                 client.reader.get_mut(),
-                &CtlToClient::Error {
-                    message: String::from("already said hello"),
-                },
+                &CtlToClient::error("already said hello"),
             )?;
             did_work = true;
         }
@@ -1635,18 +1649,24 @@ fn poll_one_ctl(client: &mut CtlClient, node: &mut SharedLayoutNode) -> io::Resu
             match dispatch_ctl_spawn(node, client, machine, command, new) {
                 Ok(_) => {}
                 Err(message) => {
-                    ctl::write_json(client.reader.get_mut(), &CtlToClient::Error { message })?
+                    ctl::write_json(client.reader.get_mut(), &CtlToClient::error(message))?
                 }
             }
             did_work = true;
         }
-        Ok(Some(CtlFromClient::Send { pane_id, keys })) => {
-            match node.runtime.ctl_send(pane_id, &keys) {
-                Ok(pane_id) => {
+        Ok(Some(CtlFromClient::Send { pane_id, keys, raw })) => {
+            let payload = if raw.is_empty() {
+                keys.into_bytes()
+            } else {
+                raw
+            };
+            match node.runtime.ctl_send(pane_id, &payload) {
+                Ok(Some(sending)) => client.sending = Some(sending),
+                Ok(None) => {
                     ctl::write_json(client.reader.get_mut(), &CtlToClient::Sent { pane_id })?
                 }
                 Err(message) => {
-                    ctl::write_json(client.reader.get_mut(), &CtlToClient::Error { message })?
+                    ctl::write_json(client.reader.get_mut(), &CtlToClient::error(message))?
                 }
             }
             did_work = true;
@@ -1657,7 +1677,7 @@ fn poll_one_ctl(client: &mut CtlClient, node: &mut SharedLayoutNode) -> io::Resu
                     ctl::write_json(client.reader.get_mut(), &CtlToClient::Focused { pane_id })?
                 }
                 Err(message) => {
-                    ctl::write_json(client.reader.get_mut(), &CtlToClient::Error { message })?
+                    ctl::write_json(client.reader.get_mut(), &CtlToClient::error(message))?
                 }
             }
             did_work = true;

@@ -2738,6 +2738,7 @@ dependencies = [
  "clap_complete",
  "clap_mangen",
  "crossterm",
+ "filedescriptor",
  "getrandom 0.3.4",
  "iroh",
  "libc",

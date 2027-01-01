@@ -1,17 +1,21 @@
 //! One local PTY process and its blocking I/O handles.
 
 use std::{
+    collections::VecDeque,
     error::Error,
     ffi::OsString,
     io::{Read, Write},
+    os::fd::AsRawFd,
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError,
         mpsc::{self, Receiver, TryRecvError},
     },
     thread::{self, JoinHandle},
+    time::Duration,
 };
 
+use filedescriptor::{FileDescriptor, POLLOUT, poll, pollfd};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
 /// Environment variable naming the pane a process is running in.
@@ -73,6 +77,118 @@ impl OutputBacklog {
     }
 }
 
+/// How much one write hands the terminal. A terminal with any room at all takes this much
+/// without making the writer wait, and a pane that ends in the middle of a long paste can say
+/// how much of it was taken.
+const INPUT_WRITE_BYTES: usize = 256;
+
+/// How often a writer waiting for room looks whether its pane was shut down.
+const INPUT_WAIT: Duration = Duration::from_millis(250);
+
+/// How much input may wait for a program that is not reading it. More is dropped: nobody types
+/// this much, and it must not grow without end.
+const MAX_QUEUED_INPUT_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Default)]
+struct InputState {
+    chunks: VecDeque<Vec<u8>>,
+    /// Bytes ever accepted for writing, and bytes the terminal has taken of them.
+    queued: u64,
+    written: u64,
+    failed: bool,
+    closed: bool,
+}
+
+/// Input on its way to the child, written by a thread of its own.
+///
+/// A terminal takes about a kilobyte that nobody reads and then makes the writer wait. The
+/// node used to be that writer, so one program busy with something else froze every pane in
+/// the session until it read again.
+#[derive(Default)]
+struct InputQueue {
+    state: Mutex<InputState>,
+    ready: Condvar,
+}
+
+impl InputQueue {
+    fn lock(&self) -> MutexGuard<'_, InputState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn close(&self) {
+        let mut state = self.lock();
+        state.closed = true;
+        state.chunks.clear();
+        self.ready.notify_one();
+    }
+
+    /// Wait until the terminal has room. `false` once it never will.
+    ///
+    /// Waiting here and not in the write, because on Linux a write that is already waiting can
+    /// miss its program's exit, and then it waits for good.
+    fn wait_for_room(&self, terminal: &FileDescriptor) -> bool {
+        loop {
+            let mut fds = [pollfd {
+                fd: terminal.as_raw_fd(),
+                events: POLLOUT,
+                revents: 0,
+            }];
+            match poll(&mut fds, Some(INPUT_WAIT)) {
+                Ok(0) if self.lock().closed => return false,
+                Ok(0) => {}
+                Ok(_) => return fds[0].revents & POLLOUT != 0,
+                // Interrupted, or not something that can be waited on here. The write says which.
+                Err(_) => return true,
+            }
+        }
+    }
+
+    fn run(&self, terminal: FileDescriptor, mut writer: Box<dyn Write + Send>) {
+        loop {
+            let mut state = self
+                .ready
+                .wait_while(self.lock(), |state| {
+                    state.chunks.is_empty() && !state.closed
+                })
+                .unwrap_or_else(PoisonError::into_inner);
+            let Some(chunk) = state.chunks.pop_front() else {
+                // Closed.
+                return;
+            };
+            drop(state);
+            for piece in chunk.chunks(INPUT_WRITE_BYTES) {
+                let taken = self.wait_for_room(&terminal)
+                    && writer.write_all(piece).is_ok()
+                    && writer.flush().is_ok();
+                let mut state = self.lock();
+                if !taken {
+                    state.failed = true;
+                    state.chunks.clear();
+                    drop(state);
+                    crate::io_wait::pulse();
+                    return;
+                }
+                state.written += piece.len() as u64;
+                if state.closed {
+                    return;
+                }
+            }
+            crate::io_wait::pulse();
+        }
+    }
+}
+
+/// How far a pane's input has got. See [`PtyHost::input_progress`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InputProgress {
+    /// Bytes accepted for the pane since it started.
+    pub queued: u64,
+    /// Bytes of those its terminal has taken.
+    pub written: u64,
+    /// The terminal is gone, and the rest will never be taken.
+    pub failed: bool,
+}
+
 static AGENT_SOCKET_PATH: OnceLock<PathBuf> = OnceLock::new();
 
 /// Publish this node's local IPC socket path to every PTY spawned afterwards.
@@ -93,7 +209,7 @@ pub fn set_agent_socket_path(path: PathBuf) {
 
 /// The single local shell PTY used by the Spike 1 terminal.
 pub struct PtyHost {
-    writer: Option<Box<dyn Write + Send>>,
+    input: Arc<InputQueue>,
     master: Option<Box<dyn MasterPty + Send>>,
     child: Option<Box<dyn Child + Send + Sync>>,
     /// `None` once shut down.
@@ -139,8 +255,18 @@ impl PtyHost {
             }
         });
 
+        let terminal = pair
+            .master
+            .as_raw_fd()
+            .ok_or("the PTY has no file descriptor")?;
+        let terminal = FileDescriptor::dup(&terminal)?;
+        // Not joined: it ends by itself within `INPUT_WAIT` of a shutdown.
+        let input = Arc::new(InputQueue::default());
+        let writer_input = Arc::clone(&input);
+        thread::spawn(move || writer_input.run(terminal, writer));
+
         Ok(Self {
-            writer: Some(writer),
+            input,
             master: Some(pair.master),
             child: Some(child),
             output_rx: Some(output_rx),
@@ -280,12 +406,34 @@ impl PtyHost {
         Ok(false)
     }
 
-    /// Write terminal input to the child PTY immediately.
+    /// Queue terminal input for the child. Never waits for the child to read it.
     pub fn write_input(&mut self, bytes: &[u8]) -> Result<(), Box<dyn Error>> {
-        let writer = self.writer.as_mut().ok_or("PTY writer is shut down")?;
-        writer.write_all(bytes)?;
-        writer.flush()?;
+        let mut state = self.input.lock();
+        if state.closed {
+            return Err("PTY writer is shut down".into());
+        }
+        if state.failed {
+            return Err("the terminal is gone".into());
+        }
+        let waiting = (state.queued - state.written) as usize;
+        if bytes.is_empty() || waiting + bytes.len() > MAX_QUEUED_INPUT_BYTES {
+            return Ok(());
+        }
+        state.queued += bytes.len() as u64;
+        state.chunks.push_back(bytes.to_vec());
+        drop(state);
+        self.input.ready.notify_one();
         Ok(())
+    }
+
+    /// How much of what was queued the child's terminal has taken.
+    pub fn input_progress(&self) -> InputProgress {
+        let state = self.input.lock();
+        InputProgress {
+            queued: state.queued,
+            written: state.written,
+            failed: state.failed || state.closed,
+        }
     }
 
     /// Resize the local PTY while retaining its existing reader and writer handles.
@@ -302,13 +450,13 @@ impl PtyHost {
         // First: a reader waiting for room would never see EOF.
         self.output_rx.take();
         self.backlog.close();
+        self.input.close();
         if let Some(mut child) = self.child.take()
             && child.try_wait()?.is_none()
         {
             child.kill()?;
             child.wait()?;
         }
-        self.writer.take();
         self.master.take();
         if let Some(reader_join) = self.reader_join.take() {
             reader_join
