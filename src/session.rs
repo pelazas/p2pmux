@@ -36,12 +36,12 @@ use crate::{
         AgentRoster, ControlLease, CoordinatorChangeRecord, CreatePane, CreateTab, DeletePane,
         DeleteTab, Delta, Envelope, Input, Join, LayoutCommit, LayoutNode, LayoutReject,
         LayoutRejectReason, LayoutRequest, LayoutSplit, LayoutState, LedgerEntryKind,
-        MarkPaneExited, MemberDescriptor, MemberKind as WireMemberKind, MembershipEvent,
-        MembershipRecord, NewPanePosition as ProtocolNewPanePosition, PROTOCOL_VERSION,
-        PaneDescriptor, PaneFailed, PaneReady, PaneReservation, PaneSubscribe, Presence,
-        PresenceRoster, ReleaseControl, RenamePane, RenameTab, SessionSnapshot, SetPaneLock,
-        SetSplitRatio, Snapshot, SplitAxis, TabDescriptor, TakeControl, UpdatePaneGrids, Welcome,
-        envelope,
+        MAX_INPUT_BYTES, MarkPaneExited, MemberDescriptor, MemberKind as WireMemberKind,
+        MembershipEvent, MembershipRecord, NewPanePosition as ProtocolNewPanePosition,
+        PROTOCOL_VERSION, PaneDescriptor, PaneFailed, PaneReady, PaneReservation, PaneSubscribe,
+        Presence, PresenceRoster, ReleaseControl, RenamePane, RenameTab, SessionSnapshot,
+        SetPaneLock, SetSplitRatio, Snapshot, SplitAxis, TabDescriptor, TakeControl,
+        UpdatePaneGrids, Welcome, envelope,
     },
     screen::ScreenFrame,
     ticket::{JoinTicket, TicketError},
@@ -5315,35 +5315,53 @@ async fn guest_control_writer_task(
     pane_id: Vec<u8>,
 ) {
     while let Some(command) = control_rx.recv().await {
-        let body = match command {
+        let bodies = match command {
             GuestControlCommand::TakeControl(known_lease_epoch) => {
-                envelope::Body::TakeControl(TakeControl {
+                vec![envelope::Body::TakeControl(TakeControl {
                     pane_id: pane_id.clone(),
                     requester_peer_id: peer_id.clone(),
                     known_lease_epoch,
-                })
+                })]
             }
-            GuestControlCommand::Input(lease_epoch, data) => envelope::Body::Input(Input {
-                pane_id: pane_id.clone(),
-                lease_epoch,
-                data,
-            }),
-            GuestControlCommand::ReleaseControl => envelope::Body::ReleaseControl(ReleaseControl {
-                pane_id: pane_id.clone(),
-            }),
+            GuestControlCommand::Input(lease_epoch, data) => {
+                input_bodies(&pane_id, lease_epoch, &data)
+            }
+            GuestControlCommand::ReleaseControl => {
+                vec![envelope::Body::ReleaseControl(ReleaseControl {
+                    pane_id: pane_id.clone(),
+                })]
+            }
         };
-        if writer
-            .write_next(&Envelope {
-                version: PROTOCOL_VERSION,
-                sender_peer_id: peer_id.clone(),
-                body: Some(body),
-            })
-            .await
-            .is_err()
-        {
-            return;
+        for body in bodies {
+            if writer
+                .write_next(&Envelope {
+                    version: PROTOCOL_VERSION,
+                    sender_peer_id: peer_id.clone(),
+                    body: Some(body),
+                })
+                .await
+                .is_err()
+            {
+                return;
+            }
         }
     }
+}
+
+/// One burst of input as the frames that carry it.
+///
+/// A frame holds [`MAX_INPUT_BYTES`] and the host ends a subscription that
+/// sends more, so a long paste used to take the pane down with it.
+fn input_bodies(pane_id: &[u8], lease_epoch: u64, data: &[u8]) -> Vec<envelope::Body> {
+    data.chunks(MAX_INPUT_BYTES)
+        .map(|chunk| {
+            envelope::Body::Input(Input {
+                pane_id: pane_id.to_vec(),
+                lease_epoch,
+                data: chunk.to_vec(),
+            })
+        })
+        .collect()
 }
 
 fn validate_welcome(
@@ -5370,6 +5388,33 @@ mod control_queue_tests {
     use super::*;
     use crate::protocol::{AgentRosterEntry, AgentRosterState};
     use tokio::sync::oneshot;
+
+    /// Issue #153: a guest's paste past the frame limit never arrived.
+    #[test]
+    fn a_long_paste_is_split_into_frames_the_host_accepts() {
+        let paste: Vec<u8> = (0..MAX_INPUT_BYTES * 2 + 100)
+            .map(|index| index as u8)
+            .collect();
+        let bodies = input_bodies(b"pane", 7, &paste);
+        assert_eq!(bodies.len(), 3);
+        let mut arrived = Vec::new();
+        for body in bodies {
+            let envelope = Envelope {
+                version: PROTOCOL_VERSION,
+                sender_peer_id: vec![1; 32],
+                body: Some(body),
+            };
+            let frame = crate::protocol::encode_frame(&envelope).expect("a frame that fits");
+            let Some(envelope::Body::Input(input)) =
+                crate::protocol::decode_frame(&frame).expect("valid").body
+            else {
+                panic!("input");
+            };
+            assert_eq!(input.lease_epoch, 7);
+            arrived.extend(input.data);
+        }
+        assert_eq!(arrived, paste);
+    }
 
     #[test]
     fn admission_pins_a_verified_machine_identity() {
