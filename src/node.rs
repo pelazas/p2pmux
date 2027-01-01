@@ -1427,6 +1427,8 @@ fn write_message(stream: &mut UnixStream, message: &NodeMessage) -> io::Result<(
 
 struct CtlClient {
     reader: BufReader<UnixStream>,
+    /// The start of a message whose end has not arrived yet.
+    partial: Vec<u8>,
     events: bool,
     seen_events: BTreeSet<(String, String)>,
     spawn_wait: Option<u64>,
@@ -1468,6 +1470,7 @@ fn accept_ctl_hello(mut reader: BufReader<UnixStream>, pin: u32, clients: &mut V
         .set_read_timeout(Some(Duration::from_millis(1)));
     clients.push(CtlClient {
         reader,
+        partial: Vec::new(),
         events: false,
         seen_events: BTreeSet::new(),
         spawn_wait: None,
@@ -1520,7 +1523,7 @@ fn poll_one_ctl(client: &mut CtlClient, node: &mut SharedLayoutNode) -> io::Resu
     if client.events {
         did_work |= publish_ctl_events(client, node)?;
     }
-    match ctl::receive_json::<CtlFromClient>(&mut client.reader) {
+    match ctl::receive_json_part::<CtlFromClient>(&mut client.reader, &mut client.partial) {
         Ok(Some(CtlFromClient::CtlHello { .. })) => {
             ctl::write_json(
                 client.reader.get_mut(),

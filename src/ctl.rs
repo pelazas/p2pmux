@@ -7,7 +7,7 @@
 
 use std::{
     error::Error,
-    io::{self, BufRead, BufReader, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     os::unix::net::UnixStream,
     path::Path,
     time::Duration,
@@ -588,9 +588,22 @@ pub fn write_json<T: Serialize>(stream: &mut UnixStream, message: &T) -> io::Res
 pub fn receive_json<T: for<'de> Deserialize<'de>>(
     reader: &mut BufReader<UnixStream>,
 ) -> io::Result<Option<T>> {
-    let mut bytes = Vec::new();
-    let count = match reader.read_until(b'\n', &mut bytes) {
-        Ok(count) => count,
+    receive_json_part(reader, &mut Vec::new())
+}
+
+/// [`receive_json`] for a reader that gives up before a whole message is here.
+///
+/// What has arrived so far stays in `partial` for the next call. Without that,
+/// the start of a message longer than the socket buffer was thrown away when
+/// the timeout fired in the middle of it, and the rest read as garbage.
+pub fn receive_json_part<T: for<'de> Deserialize<'de>>(
+    reader: &mut BufReader<UnixStream>,
+    partial: &mut Vec<u8>,
+) -> io::Result<Option<T>> {
+    // One past the limit, so a message that is too long is still seen to be.
+    let room = (MAX_FRAME + 1).saturating_sub(partial.len()) as u64;
+    match reader.by_ref().take(room).read_until(b'\n', partial) {
+        Ok(_) => {}
         Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
         Err(error)
             if error.kind() == io::ErrorKind::TimedOut
@@ -599,14 +612,15 @@ pub fn receive_json<T: for<'de> Deserialize<'de>>(
             return Ok(None);
         }
         Err(error) => return Err(error),
-    };
-    if count == 0 {
+    }
+    let bytes = std::mem::take(partial);
+    if bytes.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
             "ctl connection closed",
         ));
     }
-    if count > MAX_FRAME {
+    if bytes.len() > MAX_FRAME {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "ctl frame too large",
@@ -620,6 +634,31 @@ pub fn receive_json<T: for<'de> Deserialize<'de>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_message_that_arrives_in_two_halves_survives_the_timeout_between_them() {
+        let (mut sender, receiver) = UnixStream::pair().expect("pair");
+        receiver
+            .set_read_timeout(Some(Duration::from_millis(1)))
+            .expect("timeout");
+        let mut reader = BufReader::new(receiver);
+        let mut partial = Vec::new();
+        let mut read = || receive_json_part::<CtlFromClient>(&mut reader, &mut partial);
+
+        sender.write_all(br#"{"type":"send","pane_id""#).unwrap();
+        assert!(read().expect("still waiting").is_none());
+        sender.write_all(b":3,\"keys\":\"hi\"}\n").unwrap();
+        assert!(matches!(
+            read().expect("whole message"),
+            Some(CtlFromClient::Send { pane_id: 3, keys }) if keys == "hi"
+        ));
+
+        drop(sender);
+        assert_eq!(
+            read().expect_err("closed").kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+    }
 
     #[test]
     fn pin_mismatch_names_both_numbers_and_which_end_is_old() {
