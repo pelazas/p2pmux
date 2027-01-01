@@ -1888,6 +1888,15 @@ fn run_work(action: Option<WorkCommand>) -> Result<(), Box<dyn Error>> {
     match action {
         WorkCommand::Allow { command } => {
             let entry = crate::pairing::work_entry(&command);
+            // `work allow "$CMD"` with `CMD` unset. Refused before anything is
+            // written: it names no command, and accepting it still opened this
+            // machine to remote work.
+            if entry.is_empty() {
+                return Err(io::Error::other(
+                    "that command is empty; name one, or leave it off to allow a login shell",
+                )
+                .into());
+            }
             let added = pairing.work.allow(&command);
             // Granting a command is the consent; an allowlist behind a closed
             // `accepts_work` is a list nothing reads, and leaving the user with
@@ -1912,6 +1921,11 @@ fn run_work(action: Option<WorkCommand>) -> Result<(), Box<dyn Error>> {
             let entry = crate::pairing::work_entry(&command);
             if pairing.work.deny(&command) {
                 crate::pairing::save(&pairing)?;
+                let entry = if entry.is_empty() {
+                    "(an empty entry)"
+                } else {
+                    &entry
+                };
                 println!("your machines may no longer start `{entry}` here");
             } else {
                 println!("`{entry}` was not allowed here anyway");
