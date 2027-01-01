@@ -678,6 +678,35 @@ fn complete_matching(
         .collect()
 }
 
+/// Refuse commands that open the TUI when there is no terminal to open it on.
+///
+/// Raw mode is set on stdin when that is a terminal and on `/dev/tty` when it
+/// is not, so `echo hi | p2pmux` in a shell has somewhere to draw and is let
+/// through. Only with neither — cron, a script, `ssh` without `-t` — does
+/// setup fail, and it fails with a bare `No such device or address`. Name the
+/// command and the way out instead.
+fn require_terminal(command: &str) -> Result<(), Box<dyn Error>> {
+    let controlling_terminal = || {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/tty")
+            .is_ok()
+    };
+    if io::stdin().is_terminal() || controlling_terminal() {
+        return Ok(());
+    }
+    let name = if command.is_empty() {
+        "p2pmux".to_string()
+    } else {
+        format!("p2pmux {command}")
+    };
+    Err(io::Error::other(format!(
+        "`{name}` needs a terminal; run it from an interactive shell, or `ssh -t`"
+    ))
+    .into())
+}
+
 /// Run the commands that must not pay for an async runtime, returning `None`
 /// for everything else.
 ///
@@ -992,7 +1021,10 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
         | Some(Command::Telemetry { .. })
         | Some(Command::Doctor)
         | Some(Command::Ctl { .. }) => Ok(()),
-        Some(Command::Local) => crate::tui::run_local(),
+        Some(Command::Local) => {
+            require_terminal("local")?;
+            crate::tui::run_local()
+        }
         Some(Command::Config { command }) => match command {
             ConfigCommand::Init => {
                 crate::config::init()?;
@@ -1039,6 +1071,7 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
             {
                 return Err(error.into());
             }
+            require_terminal("create")?;
             {
                 let mut stdout = io::stdout().lock();
                 writeln!(stdout, "{TRUST_WARNING}\n")?;
@@ -1150,6 +1183,7 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
                 stdout.flush()?;
             }
             let ticket = resolve_join_ticket(&ticket).await?;
+            require_terminal("join")?;
             let live = crate::session_store::SessionStore::for_current_user()?.list_live()?;
             if let Some(descriptor) = live_session_matching_ticket(&live, &ticket.to_string()) {
                 return crate::client::run(descriptor);
@@ -1288,15 +1322,18 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
         }
         Some(Command::Ticket { session }) => print_join_ticket(session),
         Some(Command::Code { session }) => print_join_code(session),
-        Some(Command::Attach { name }) => crate::client::run(&match name {
-            Some(name) => find_live(&name)?,
-            None => {
-                newest_live(&crate::session_store::SessionStore::for_current_user()?.list_live()?)
-                    .ok_or(CliError(
+        Some(Command::Attach { name }) => {
+            require_terminal("attach")?;
+            crate::client::run(&match name {
+                Some(name) => find_live(&name)?,
+                None => newest_live(
+                    &crate::session_store::SessionStore::for_current_user()?.list_live()?,
+                )
+                .ok_or(CliError(
                     "no session is running on this machine; `p2pmux` starts one",
-                ))?
-            }
-        }),
+                ))?,
+            })
+        }
         Some(Command::Kill { name, yes }) => {
             let descriptor = find_live(&name)?;
             if descriptor.role == crate::session_store::SessionRole::Coordinator && !yes {
@@ -2169,6 +2206,7 @@ fn machine_rows() -> Result<Vec<crate::tui::MachineRow>, Box<dyn Error>> {
 /// `--resume` still reaches the picker, and `p2pmux attach` still goes back to a
 /// session already running here.
 async fn open_home() -> Result<(), Box<dyn Error>> {
+    require_terminal("")?;
     let store = crate::session_store::SessionStore::for_current_user()?;
     let pairing = crate::pairing::load_or_empty();
     // A node here is already in the fleet's session: use it rather than standing
@@ -2478,6 +2516,7 @@ fn start_solo_session(
 }
 
 fn resume_picker(always_picker: bool) -> Result<(), Box<dyn Error>> {
+    require_terminal("--resume")?;
     let sessions = crate::session_store::SessionStore::for_current_user()?.list_live()?;
     if sessions.is_empty() {
         if always_picker {
