@@ -5,14 +5,17 @@ use std::{
     error::Error,
     ffi::OsString,
     io::{Read, Write},
+    os::fd::AsRawFd,
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError,
         mpsc::{self, Receiver, TryRecvError},
     },
     thread::{self, JoinHandle},
+    time::Duration,
 };
 
+use filedescriptor::{FileDescriptor, POLLOUT, poll, pollfd};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
 /// Environment variable naming the pane a process is running in.
@@ -74,9 +77,13 @@ impl OutputBacklog {
     }
 }
 
-/// How much one write hands the terminal. Small, so that a pane that ends in the middle of a
-/// long paste can say how much of it was taken.
-const INPUT_WRITE_BYTES: usize = 1024;
+/// How much one write hands the terminal. A terminal with any room at all takes this much
+/// without making the writer wait, and a pane that ends in the middle of a long paste can say
+/// how much of it was taken.
+const INPUT_WRITE_BYTES: usize = 256;
+
+/// How often a writer waiting for room looks whether its pane was shut down.
+const INPUT_WAIT: Duration = Duration::from_millis(250);
 
 /// How much input may wait for a program that is not reading it. More is dropped: nobody types
 /// this much, and it must not grow without end.
@@ -115,7 +122,28 @@ impl InputQueue {
         self.ready.notify_one();
     }
 
-    fn run(&self, mut writer: Box<dyn Write + Send>) {
+    /// Wait until the terminal has room. `false` once it never will.
+    ///
+    /// Waiting here and not in the write, because on Linux a write that is already waiting can
+    /// miss its program's exit, and then it waits for good.
+    fn wait_for_room(&self, terminal: &FileDescriptor) -> bool {
+        loop {
+            let mut fds = [pollfd {
+                fd: terminal.as_raw_fd(),
+                events: POLLOUT,
+                revents: 0,
+            }];
+            match poll(&mut fds, Some(INPUT_WAIT)) {
+                Ok(0) if self.lock().closed => return false,
+                Ok(0) => {}
+                Ok(_) => return fds[0].revents & POLLOUT != 0,
+                // Interrupted, or not something that can be waited on here. The write says which.
+                Err(_) => return true,
+            }
+        }
+    }
+
+    fn run(&self, terminal: FileDescriptor, mut writer: Box<dyn Write + Send>) {
         loop {
             let mut state = self
                 .ready
@@ -124,22 +152,23 @@ impl InputQueue {
                 })
                 .unwrap_or_else(PoisonError::into_inner);
             let Some(chunk) = state.chunks.pop_front() else {
+                // Closed.
                 return;
             };
             drop(state);
             for piece in chunk.chunks(INPUT_WRITE_BYTES) {
-                let taken = writer.write_all(piece).and_then(|()| writer.flush());
+                let taken = self.wait_for_room(&terminal)
+                    && writer.write_all(piece).is_ok()
+                    && writer.flush().is_ok();
                 let mut state = self.lock();
-                match taken {
-                    Ok(()) => state.written += piece.len() as u64,
-                    Err(_) => {
-                        state.failed = true;
-                        state.chunks.clear();
-                        drop(state);
-                        crate::io_wait::pulse();
-                        return;
-                    }
+                if !taken {
+                    state.failed = true;
+                    state.chunks.clear();
+                    drop(state);
+                    crate::io_wait::pulse();
+                    return;
                 }
+                state.written += piece.len() as u64;
                 if state.closed {
                     return;
                 }
@@ -226,11 +255,15 @@ impl PtyHost {
             }
         });
 
-        // Never joined: a write can stay stuck on a terminal that a background job of the
-        // child's still holds open.
+        let terminal = pair
+            .master
+            .as_raw_fd()
+            .ok_or("the PTY has no file descriptor")?;
+        let terminal = FileDescriptor::dup(&terminal)?;
+        // Not joined: it ends by itself within `INPUT_WAIT` of a shutdown.
         let input = Arc::new(InputQueue::default());
         let writer_input = Arc::clone(&input);
-        thread::spawn(move || writer_input.run(writer));
+        thread::spawn(move || writer_input.run(terminal, writer));
 
         Ok(Self {
             input,
