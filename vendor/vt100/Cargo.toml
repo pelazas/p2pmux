@@ -1,19 +1,24 @@
 [package]
-name = "vt100"
+name = "p2pmux-vt100"
 version = "0.16.2"
 edition = "2021"
 rust-version = "1.70"
 authors = ["Jesse Luehrs <doy@tozt.net>"]
-description = "Library for parsing terminal data"
+description = "The vt100 terminal parser, with the changes p2pmux needs"
 license = "MIT"
-repository = "https://github.com/doy/vt100-rust"
-publish = false
+repository = "https://github.com/pelazas/p2pmux"
 
-# vt100 0.16.2, with the SGR attributes and focus-event mode p2pmux has to
-# carry through a pane. The crates.io release stores bold, dim, italic,
-# underline, inverse and two colours, and drops everything else on parse.
+# vt100 0.16.2 (https://github.com/doy/vt100-rust), with the SGR attributes and
+# focus-event mode p2pmux has to carry through a pane. The original stores bold, dim,
+# italic, underline, inverse and two colours, and drops everything else on parse.
 # It also hands over each row that scrolls off, so a long history can be kept
 # without parsing output one line at a time.
+
+# Under a name of its own because crates.io builds p2pmux against what is published there,
+# never against this directory. Publish this first whenever it has changed.
+
+[lib]
+name = "vt100"
 
 [dependencies]
 itoa = "1.0.15"
