@@ -686,7 +686,18 @@ pub(in crate::tui) fn render_shared_multi_pane(
             theme,
             title_width,
         );
-        let bottom_chrome = zoomed || chips.is_some();
+        // Its last screen stays up, because it is still worth reading, but it must not pass
+        // for a live one: keys typed into it go nowhere.
+        let silent = !pane.exited
+            && screens.contains_key(&pane_id)
+            && tui.pane_views.get(&pane_id).is_some_and(|view| !view.ready);
+        if silent {
+            block = block.title_bottom(
+                Line::styled(" not responding ", Style::default().fg(theme.footer_orange))
+                    .alignment(Alignment::Left),
+            );
+        }
+        let bottom_chrome = zoomed || silent || chips.is_some();
         if let Some(chips) = chips {
             block = block.title_bottom(chips);
         }
@@ -725,7 +736,7 @@ pub(in crate::tui) fn render_shared_multi_pane(
                             .filter(|selection| selection.pane_id == pane_id),
                     )
                     .at_scrollback(scrollback)
-                    .dimmed(pane_recedes(tui, pane_id, &view, focused, scrollback)),
+                    .dimmed(silent || pane_recedes(tui, pane_id, &view, focused, scrollback)),
                 viewport,
             );
             render_clip_indicators(
@@ -812,6 +823,33 @@ mod tests {
         PRESENCE_WATCHING, inbox_segment, member_color, pane_border_color, pane_presence_chips,
         pane_title, render_multi_pane, render_shared_multi_pane,
     };
+
+    /// Issue #154: a pane whose host had stopped answering still looked live.
+    #[test]
+    fn a_pane_whose_host_stopped_answering_says_so() {
+        let snapshot = layout(
+            vec![Tab {
+                tab_id: 1,
+                root: Node::Leaf { pane_id: 1 },
+                title: None,
+            }],
+            &[(1, 2, 2)],
+        );
+        let mut tui = MultiPaneTui::new(snapshot).expect("layout");
+        let mut parser = vt100::Parser::new(2, 2, 0);
+        parser.process(b"ok");
+        let screens = BTreeMap::from([(1, parser.screen())]);
+        for (ready, marked) in [(true, false), (false, true)] {
+            tui.set_pane_view(1, PaneViewState::from_chrome(ready, None, false));
+            let mut terminal = Terminal::new(TestBackend::new(60, 8)).expect("terminal");
+            terminal
+                .draw(|frame| render_multi_pane(frame, &tui, &screens))
+                .expect("draw");
+            let drawn = terminal.backend().to_string();
+            assert_eq!(drawn.contains("not responding"), marked, "{drawn}");
+            assert!(drawn.contains("ok"), "its last screen stays up: {drawn}");
+        }
+    }
 
     #[test]
     fn shared_footer_places_rejection_notice_after_help() {
@@ -1697,7 +1735,7 @@ mod tests {
     fn cropped_pane_marks_each_hidden_grid_edge() {
         let mut parser = vt100::Parser::new(3, 10, 0);
         parser.process(b"\x1b[?25l");
-        let tui = MultiPaneTui::new(layout(
+        let mut tui = MultiPaneTui::new(layout(
             vec![Tab {
                 tab_id: 1,
                 root: Node::Leaf { pane_id: 1 },
@@ -1706,6 +1744,7 @@ mod tests {
             &[(1, 3, 10)],
         ))
         .expect("valid layout");
+        tui.set_pane_view(1, PaneViewState::from_chrome(true, None, false));
         tui.pane_view(1)
             .expect("pane view")
             .origin

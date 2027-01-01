@@ -305,7 +305,8 @@ The tab bar's right edge reports the session's connectivity: `direct 55ms` when 
 peer-to-peer, `relayed 120ms` when it is going through a relay server, and `×N` when more than one
 peer is connected. A member who detached stops counting, unless a pane here is running on their
 machine. The number shown is always the worst path, since one peer stuck on a relay is
-the thing worth noticing. `locked · direct 55ms` when the session is locked.
+the thing worth noticing. A peer nothing has arrived from for eight seconds shows as `no reply 12s`,
+and its panes are dimmed and marked `not responding` until it answers. `locked · direct 55ms` when the session is locked.
 
 Nested ratio-controlled splits go four deep, at most 8 panes per tab and at most 9 tabs. Each pane
 title shows `Pane #N host: <name> control: free|<name>|…`. A pane being driven by a member is
