@@ -32,7 +32,7 @@ def main() -> int:
     # member. Only a detached member is reusable by a later `join`.
     with Harness("join-after-detach-same-home") as harness:
         _, ticket = harness.create_room("host")
-        guest = harness.join_room("guest", ticket)
+        guest = harness.join_room("guest", ticket, home=harness.home)
         wait_for_descriptor_count(harness.session_descriptors, 2)
 
         guest.key("ctrl_q")
@@ -42,7 +42,7 @@ def main() -> int:
             time.sleep(0.1)
         assert not guest.alive, "guest did not detach"
 
-        harness.join_room("guest-rejoin", ticket)
+        harness.join_room("guest-rejoin", ticket, home=harness.home)
         wait_for_descriptor_count(harness.session_descriptors, 2)
 
     # Separate HOMEs model the real two-machine report. A member keeps its
@@ -51,7 +51,7 @@ def main() -> int:
         "join-after-detach-guest"
     ) as guest_harness:
         host, ticket = host_harness.create_room("host")
-        guest = guest_harness.join_room("guest", ticket)
+        guest = guest_harness.join_room("guest", ticket, home=guest_harness.home)
 
         host.run_in_shell(f"echo {first_marker}")
         guest.wait_for(first_marker, timeout=20)

@@ -146,7 +146,8 @@ def run_once(index: int, verbose: bool) -> list[tuple[str, bool, str]]:
         check("guest client exits on Ctrl+Q then d", not guest.alive, f"exit={guest.exit_code}")
 
         if member is not None:
-            again = harness.spawn("rejoin", ["attach", member["name"]], cols=100, rows=28)
+            again = harness.spawn("rejoin", ["attach", member["name"]], cols=100, rows=28,
+                                  env={"HOME": str(harness.home / "guest-guest")})
             try:
                 again.wait_ready(timeout=30)
                 again.wait_for(r"Pane #\d+", timeout=30)

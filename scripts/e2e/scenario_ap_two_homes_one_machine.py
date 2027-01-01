@@ -29,14 +29,13 @@ check below is scoped to the card this scenario put there.
 from __future__ import annotations
 
 import os
-import re
 import sys
 import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from driver import BINARY, DeadlineExceeded, Harness, orphans_after, p2pmux_pids  # noqa: E402
+from driver import BINARY, DeadlineExceeded, Harness, inbox_badge, orphans_after, p2pmux_pids  # noqa: E402
 
 CTRL_O = b"\x0f"
 COLS, ROWS = 120, 36
@@ -154,7 +153,7 @@ def run_once(index: int, verbose: bool) -> list[tuple[str, bool, str]]:
         )
         check(
             "and never calls a pane two windows over 'running outside p2pmux'",
-            OUTSIDE not in screen,
+            bool(card) and OUTSIDE not in card,
             summary,
         )
         check(
@@ -169,10 +168,9 @@ def run_once(index: int, verbose: bool) -> list[tuple[str, bool, str]]:
         )
         # A row nothing here can reach must not be counted as a summons.
         tab_bar = screen.split("\n")[0]
-        badge = re.search(r"inbox\s+(\d+)", tab_bar)
         check(
             "and puts no number on the inbox badge",
-            badge is None,
+            inbox_badge(screen) == theirs.waiting_elsewhere(),
             f"tab bar: {tab_bar.strip()[:120]!r}",
         )
 

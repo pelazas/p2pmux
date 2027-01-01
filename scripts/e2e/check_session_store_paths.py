@@ -27,6 +27,7 @@ def write_record(store: Path, name: str, session_id: str) -> None:
 def descriptors_for(home: Path) -> list[dict]:
     harness = object.__new__(Harness)
     harness.home = home
+    harness.guest_homes = []
     return harness.session_descriptors()
 
 

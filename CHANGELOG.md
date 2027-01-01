@@ -22,6 +22,7 @@ Fixes from the daily runs. No protocol change.
 - A locked session lets a member back in after its p2pmux restarts (#175).
 - `p2pmux attach` with no name picks the newest session nobody is attached to (#177).
 - `p2pmux create` refuses a name that is already running (#150).
+- A node waits for a client that is slow to say hello, so p2pmux starts on a heavily loaded machine.
 - A terminal too small for the layout no longer ends the node and everything in it (#161).
 
 **Panes**
@@ -40,6 +41,7 @@ Fixes from the daily runs. No protocol change.
 - `p2pmux work` treats a quoted and an unquoted command as the same entry, and refuses a blank one
   (#148, #157).
 - The tab bar stops counting links to members who detached (#165).
+- The inbox lists an agent once when two windows on the same machine share its session.
 - A long `p2pmux ctl send` no longer loses a message that arrives in two parts.
 
 ## v0.1.17 — 2026-09-18
