@@ -266,11 +266,11 @@ enum Command {
     /// Go back to a session already running on this machine.
     ///
     /// Bare `p2pmux` starts somewhere new; this is how you return to somewhere
-    /// old. With no name it takes the session started most recently here, which
-    /// is what "put me back" means when only one is running.
+    /// old. With no name it takes the session started most recently here that
+    /// is not open in another terminal, which is what "put me back" means.
     Attach {
         /// The memorable session name, as listed by `p2pmux list`. Omit it to
-        /// take the most recently started one.
+        /// take the most recently started one that is free.
         #[arg(add = clap_complete::ArgValueCompleter::new(complete_sessions))]
         name: Option<String>,
     },
@@ -1336,15 +1336,12 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
         Some(Command::Code { session }) => print_join_code(session),
         Some(Command::Attach { name }) => {
             require_terminal("attach")?;
-            crate::client::run(&match name {
-                Some(name) => find_live(&name)?,
-                None => newest_live(
-                    &crate::session_store::SessionStore::for_current_user()?.list_live()?,
-                )
-                .ok_or(CliError(
-                    "no session is running on this machine; `p2pmux` starts one",
-                ))?,
-            })
+            match name {
+                Some(name) => crate::client::run(&find_live(&name)?),
+                None => attach_newest_free(
+                    crate::session_store::SessionStore::for_current_user()?.list_live()?,
+                ),
+            }
         }
         Some(Command::Kill { name, yes }) => {
             let descriptor = find_live(&name)?;
@@ -2309,6 +2306,39 @@ async fn open_home() -> Result<(), Box<dyn Error>> {
     // screen a first run is least able to interpret. Rejoining a fleet session
     // is the opposite case and keeps the inbox.
     crate::client::run_on(&descriptor, crate::client::StartScreen::Session)
+}
+
+/// Attach the newest session no other terminal is in.
+///
+/// A session open in another window is not one to go back to, and stopping at
+/// it would leave an older one that is free unreachable without its name.
+fn attach_newest_free(
+    mut live: Vec<crate::session_store::SessionDescriptor>,
+) -> Result<(), Box<dyn Error>> {
+    live.sort_by_key(|session| std::cmp::Reverse(session.created_at));
+    for descriptor in &live {
+        if let Some(result) = attach_unless_busy(descriptor, crate::client::StartScreen::Session) {
+            return result;
+        }
+    }
+    Err(io::Error::other(match live.as_slice() {
+        [] => String::from("no session is running on this machine; `p2pmux` starts one"),
+        [only] => format!(
+            "{} is already open in another terminal; detach it there with Ctrl+Q then d, \
+             or `p2pmux create` starts another session",
+            only.name
+        ),
+        several => format!(
+            "every session here is already open in another terminal ({}); detach one there \
+             with Ctrl+Q then d, or `p2pmux create` starts another session",
+            several
+                .iter()
+                .map(|session| session.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    })
+    .into())
 }
 
 /// Attach `descriptor`, unless another terminal is already in it.
