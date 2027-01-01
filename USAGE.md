@@ -806,7 +806,8 @@ Set a peer-visible display name once with `p2pmux config set name pelazas`; insp
 the value for that run and future sessions.
 
 Run `p2pmux config init` to create a fully commented configuration template; it refuses to
-overwrite an existing file.
+overwrite an existing file. A key p2pmux does not know is ignored with a warning that names it and
+the closest one that exists, and `p2pmux doctor` repeats it.
 
 ### Dimming
 

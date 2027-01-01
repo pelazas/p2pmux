@@ -397,12 +397,8 @@ pub fn run_on(
     start: StartScreen,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let config_path = crate::config::config_path()?;
-    let config = crate::config::load_config_from(&config_path).map_err(|error| {
-        io::Error::other(format!(
-            "could not load config {}: {error}",
-            config_path.display()
-        ))
-    })?;
+    let config = crate::config::load_config_from(&config_path)
+        .map_err(|error| io::Error::other(format!("could not load config {error}")))?;
     let ui = config.ui;
     let mut stream = UnixStream::connect(&descriptor.socket_path)?;
     let read_stream = stream.try_clone()?;

@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     env, fmt, fs, io,
     path::{Path, PathBuf},
     sync::atomic::{AtomicUsize, Ordering},
@@ -17,6 +18,15 @@ pub enum ConfigError {
     InvalidName(&'static str),
     Io(io::Error),
     Parse(toml::de::Error),
+    /// Something wrong with the config file at this path.
+    File(PathBuf, Box<ConfigError>),
+}
+
+impl ConfigError {
+    /// Name the file the problem is in, which is the first thing to know about it.
+    fn in_file(self, path: &Path) -> Self {
+        Self::File(path.to_owned(), Box::new(self))
+    }
 }
 
 impl fmt::Display for ConfigError {
@@ -26,6 +36,7 @@ impl fmt::Display for ConfigError {
             Self::InvalidName(message) => f.write_str(message),
             Self::Io(error) => error.fmt(f),
             Self::Parse(error) => error.fmt(f),
+            Self::File(path, error) => write!(f, "{}: {error}", path.display()),
         }
     }
 }
@@ -154,6 +165,8 @@ struct ConfigFile {
     display_name: Option<String>,
     #[serde(default)]
     ui: UiConfigFile,
+    #[serde(flatten)]
+    unknown: BTreeMap<String, toml::Value>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -161,6 +174,8 @@ struct UiConfigFile {
     #[serde(default)]
     theme: UiThemeFile,
     dim_unfocused_panes: Option<bool>,
+    #[serde(flatten)]
+    unknown: BTreeMap<String, toml::Value>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -188,6 +203,8 @@ struct UiThemeFile {
     pane_border_idle: Option<String>,
     pane_border_remote_control: Option<String>,
     member_colors: Option<Vec<String>>,
+    #[serde(flatten)]
+    unknown: BTreeMap<String, toml::Value>,
 }
 
 pub fn config_path() -> Result<PathBuf, ConfigError> {
@@ -228,7 +245,10 @@ pub fn load_config_from(path: &Path) -> Result<Config, ConfigError> {
     Ok(config)
 }
 
-/// Theme problems a bad `[ui.theme]` value produced, each naming the file.
+/// The config, and everything in the file that had no effect, each naming it.
+///
+/// An unknown key is reported rather than refused, so a config written for a
+/// newer p2pmux still loads.
 ///
 /// A bad colour used to fail every command, including `config get`, so the file
 /// could not be fixed from the CLI. The value falls back to the built-in colour
@@ -239,14 +259,25 @@ pub(crate) fn load_config_reporting(path: &Path) -> Result<(Config, Vec<String>)
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             return Ok((Config::default(), Vec::new()));
         }
-        Err(error) => return Err(error.into()),
+        Err(error) => return Err(ConfigError::Io(error).in_file(path)),
     };
-    let config: ConfigFile = toml::from_str(&text).map_err(ConfigError::Parse)?;
+    let config: ConfigFile =
+        toml::from_str(&text).map_err(|error| ConfigError::Parse(error).in_file(path))?;
     let display_name = config
         .display_name
         .map(|name| validate_display_name(&name))
-        .transpose()?;
+        .transpose()
+        .map_err(|error| error.in_file(path))?;
     let mut warnings = Vec::new();
+    for (section, unknown) in [
+        ("", &config.unknown),
+        ("ui", &config.ui.unknown),
+        ("ui.theme", &config.ui.theme.unknown),
+    ] {
+        for key in unknown.keys() {
+            warnings.push(unknown_key_warning(path, section, key));
+        }
+    }
     let mut theme = UiTheme::default();
     let mut apply = |color: &mut Color, value: Option<String>, key: &'static str| {
         apply_color(color, value, key, path, &mut warnings);
@@ -383,8 +414,75 @@ pub(crate) fn load_config_reporting(path: &Path) -> Result<(Config, Vec<String>)
 pub(crate) fn doctor_config_lines(path: &Path) -> Vec<String> {
     match load_config_reporting(path) {
         Ok((_, warnings)) => warnings,
-        Err(error) => vec![format!("{}: {error}", path.display())],
+        Err(error) => vec![error.to_string()],
     }
+}
+
+/// Every key a config file can hold, each with the section it belongs in.
+///
+/// Read from the template `p2pmux config init` writes, which shows them all.
+fn known_keys() -> Vec<(&'static str, &'static str)> {
+    let mut section = "";
+    let mut keys = Vec::new();
+    for line in DEFAULT_CONFIG_TEMPLATE.lines() {
+        if let Some(name) = line
+            .strip_prefix('[')
+            .and_then(|line| line.strip_suffix(']'))
+        {
+            section = name;
+        } else if let Some((key, _)) = line
+            .strip_prefix("# ")
+            .and_then(|line| line.split_once(" = "))
+        {
+            keys.push((section, key));
+        }
+    }
+    keys
+}
+
+fn unknown_key_warning(path: &Path, section: &str, key: &str) -> String {
+    let place = |section: &str| match section {
+        "" => String::from("at the top of the file"),
+        section => format!("under [{section}]"),
+    };
+    let keys = known_keys();
+    let hint = if let Some((home, _)) = keys.iter().find(|(_, known)| *known == key) {
+        format!("; it belongs {}", place(home))
+    } else {
+        keys.iter()
+            .filter(|(home, _)| *home == section)
+            // `name` is what `p2pmux config set` calls it.
+            .find(|(_, known)| key == "name" && *known == "display_name")
+            .or_else(|| {
+                keys.iter()
+                    .filter(|(home, _)| *home == section)
+                    .min_by_key(|(_, known)| edit_distance(key, known))
+                    .filter(|(_, known)| edit_distance(key, known) <= 1 + known.len() / 6)
+            })
+            .map(|(_, known)| format!("; did you mean `{known}`?"))
+            .unwrap_or_default()
+    };
+    format!(
+        "{}: unknown key `{key}` {} is ignored{hint}",
+        path.display(),
+        place(section)
+    )
+}
+
+/// How many single-character edits turn `left` into `right`.
+fn edit_distance(left: &str, right: &str) -> usize {
+    let right: Vec<char> = right.chars().collect();
+    let mut row: Vec<usize> = (0..=right.len()).collect();
+    for (i, from) in left.chars().enumerate() {
+        let mut diagonal = row[0];
+        row[0] = i + 1;
+        for (j, to) in right.iter().enumerate() {
+            let substituted = diagonal + usize::from(from != *to);
+            diagonal = row[j + 1];
+            row[j + 1] = substituted.min(row[j] + 1).min(diagonal + 1);
+        }
+    }
+    row[right.len()]
 }
 
 fn apply_color(
@@ -474,9 +572,10 @@ pub fn save_to(path: &Path, name: &str) -> Result<String, ConfigError> {
     let mut document = match fs::read_to_string(path) {
         Ok(text) => text
             .parse::<toml_edit::DocumentMut>()
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+            .map_err(|error| ConfigError::Io(error).in_file(path))?,
         Err(error) if error.kind() == io::ErrorKind::NotFound => toml_edit::DocumentMut::new(),
-        Err(error) => return Err(error.into()),
+        Err(error) => return Err(ConfigError::Io(error).in_file(path)),
     };
     document["display_name"] = toml_edit::value(display_name.as_str());
     atomic_write(path, &document.to_string())?;
@@ -611,6 +710,80 @@ mod tests {
         );
 
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    fn lines_for(text: &[u8]) -> (PathBuf, Vec<String>) {
+        let path = temp_config_path();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, text).unwrap();
+        let lines = doctor_config_lines(&path);
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        (path, lines)
+    }
+
+    /// Issue #163: a misspelled key was accepted in silence and did nothing.
+    #[test]
+    fn a_key_that_does_nothing_is_named_with_the_one_it_was_meant_to_be() {
+        for (text, problem) in [
+            (
+                "display_nmae = \"box\"\n",
+                "unknown key `display_nmae` at the top of the file is ignored; did you mean `display_name`?",
+            ),
+            (
+                "name = \"box\"\n",
+                "unknown key `name` at the top of the file is ignored; did you mean `display_name`?",
+            ),
+            (
+                "dim_unfocused_panes = true\n",
+                "unknown key `dim_unfocused_panes` at the top of the file is ignored; it belongs under [ui]",
+            ),
+            (
+                "[ui.theme]\nfooter_acent = \"red\"\n",
+                "unknown key `footer_acent` under [ui.theme] is ignored; did you mean `footer_accent`?",
+            ),
+            (
+                "[network]\nport = 1\n",
+                "unknown key `network` at the top of the file is ignored",
+            ),
+        ] {
+            let (path, lines) = lines_for(text.as_bytes());
+            assert_eq!(lines, [format!("{}: {problem}", path.display())]);
+        }
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_named_once() {
+        for text in [&b"display_name = \"box\n"[..], b"display_name = \"\xff\"\n"] {
+            let (path, lines) = lines_for(text);
+            assert_eq!(lines.len(), 1);
+            assert_eq!(
+                lines[0].matches(&path.display().to_string()).count(),
+                1,
+                "{}",
+                lines[0]
+            );
+        }
+    }
+
+    /// The template is where the suggestions come from, so every key has to be
+    /// in it and every key in it has to be one that loads.
+    #[test]
+    fn the_template_lists_every_key_and_no_other() {
+        let uncommented: String = DEFAULT_CONFIG_TEMPLATE
+            .lines()
+            .map(|line| match line.strip_prefix("# ") {
+                Some(setting) if setting.contains(" = ") => setting,
+                _ => line,
+            })
+            .flat_map(|line| [line, "\n"])
+            .collect();
+        let (_, lines) = lines_for(uncommented.as_bytes());
+        assert!(lines.is_empty(), "{lines:?}");
+        // Two outside the theme, and one per theme field.
+        let theme_fields = format!("{:?}", UiThemeFile::default())
+            .matches(": None")
+            .count();
+        assert_eq!(known_keys().len(), 2 + theme_fields);
     }
 
     #[test]
