@@ -204,6 +204,30 @@ fn a_lost_accepted_client_stops_its_node() {
     );
 }
 
+/// A client on a busy machine can be stopped between connecting and saying hello. The node
+/// gave it five milliseconds and then hung up.
+#[test]
+fn a_client_slow_to_say_hello_is_still_let_in() {
+    let fixture = Fixture::start("slow-hello");
+    let mut stream = UnixStream::connect(&fixture.socket).unwrap();
+    let mut frame = serde_json::to_vec(&ClientMessage::Hello { cols: 80, rows: 24 }).unwrap();
+    frame.push(b'\n');
+    std::thread::sleep(Duration::from_millis(150));
+    stream.write_all(&frame[..10]).unwrap();
+    std::thread::sleep(Duration::from_millis(150));
+    stream.write_all(&frame[10..]).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    assert!(matches!(
+        receive(&mut reader),
+        NodeMessage::AttachAccepted { .. }
+    ));
+    receive_until_snapshot(&mut reader);
+}
+
 #[test]
 fn a_session_outlives_every_kind_of_bad_local_client() {
     let mut fixture = Fixture::start("rude");
