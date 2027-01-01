@@ -514,7 +514,7 @@ impl SharedLayoutRuntime {
     }
 
     pub(in crate::tui) fn drain(&mut self) -> Result<bool, Box<dyn Error>> {
-        let mut changed = false;
+        let mut changed = self.retire_refused_input();
         self.retry_tick = self.retry_tick.saturating_add(1);
         let mut seen_presence_epoch = self.seen_presence_epoch;
         let mut seen_agent_generations = std::mem::take(&mut self.seen_agent_generations);

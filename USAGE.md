@@ -215,7 +215,8 @@ sandbox `HOME` cannot delete a running session's record or unlink its socket.
 Only one peer controls a pane while they are actively typing. After 30 seconds without
 activity, the host clears the controller and the pane becomes free. The next member's ordinary key
 claims the free pane and is delivered as its first input; active typing is protected, so there is
-no forced takeover. A pane's host owns its PTY, not its control lease: newly created split and tab
+no forced takeover. Anything you type into a pane someone else is using is not sent, and the footer
+says who has it. A pane's host owns its PTY, not its control lease: newly created split and tab
 panes start free. Ctrl+Q answered with `d` detaches only the local p2pmux view and releases its
 local control leases; F9 and F10 continue through to the focused PTY.
 
