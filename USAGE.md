@@ -199,8 +199,15 @@ Two consequences worth knowing before you need them:
 - The panes of a machine that went quiet stay put as unavailable placeholders. They are not reaped
   on a timer, because removing them would rearrange the grid under people mid-sentence.
 
-`P2PMUX_FAILOVER_GRACE_SECS` overrides the five-minute window for a session, which is mostly of
+`P2PMUX_FAILOVER_GRACE_SECS` overrides both five-minute windows for a session, which is mostly of
 interest to the end-to-end tests.
+
+### When a guest goes quiet
+
+A guest whose network drops, or whose laptop goes to sleep, keeps its place for the same five
+minutes. Its shells keep running on its own machine, its panes stay in the layout, and everybody
+else carries on, layout changes included. When the link is back it reattaches by itself. After five
+minutes its panes are removed. A guest that leaves on purpose takes its panes with it at once.
 
 ### When the session itself ends
 

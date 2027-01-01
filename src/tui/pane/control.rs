@@ -113,6 +113,14 @@ impl SharedControl {
         }
     }
 
+    /// Whether a member's link died and its place is being kept. Only the coordinator knows.
+    pub(in crate::tui) fn is_away(&self, peer_id: &[u8]) -> bool {
+        match self {
+            Self::Host(host) => host.is_away(peer_id),
+            Self::Member(_) => false,
+        }
+    }
+
     /// Tell the other machines in this session about a session started here.
     ///
     /// The coordinator relays it to every member and acts on it itself; a

@@ -72,6 +72,10 @@ pub struct LayoutCoordinator {
     /// The proved machine behind each peer on the roster, for those that have one. A peer id
     /// lasts as long as its process, so this is what recognizes a member that restarted.
     machines: BTreeMap<Vec<u8>, Vec<u8>>,
+    /// Members whose link died without a goodbye, and when. They keep their place and their
+    /// panes until `away_grace` runs out.
+    away: BTreeMap<Vec<u8>, Instant>,
+    away_grace: Duration,
 }
 
 /// What applying one request did to the layout, before the ledger seals it.
@@ -308,6 +312,8 @@ impl LayoutCoordinator {
             locked: false,
             roster: MemberRoster::default(),
             machines: BTreeMap::new(),
+            away: BTreeMap::new(),
+            away_grace: crate::failover::configured_grace(),
         })
     }
 
@@ -362,6 +368,8 @@ impl LayoutCoordinator {
             locked: false,
             roster,
             machines,
+            away: BTreeMap::new(),
+            away_grace: crate::failover::configured_grace(),
         })
     }
 
@@ -627,6 +635,7 @@ impl LayoutCoordinator {
         identity: crate::layout::MemberIdentity,
     ) -> Result<MembershipChange, CoordinatorError> {
         let endpoint_addr = serialized_endpoint(&peer_id, endpoint_addr)?;
+        self.away.remove(&peer_id);
         if let Some(existing) = self
             .state
             .members()
@@ -712,12 +721,50 @@ impl LayoutCoordinator {
         )
     }
 
-    pub fn remove_member(&mut self, peer_id: &[u8]) -> Result<MembershipChange, CoordinatorError> {
-        let invalidated = self.state.remove_member(peer_id)?;
-        self.prune_agent_rosters();
+    fn has_member(&self, peer_id: &[u8]) -> bool {
+        self.state
+            .members()
+            .iter()
+            .any(|member| member.peer_id == peer_id)
+    }
+
+    /// Keep the place of a member that went quiet, because it may be back.
+    ///
+    /// Issue #152: thirty seconds without a network used to close the shells on the machine
+    /// that lost it. Returns when it was marked, for the expiry to recognize its own mark by.
+    fn mark_away(&mut self, peer_id: &[u8]) -> Option<Instant> {
+        if !self.has_member(peer_id) {
+            return None;
+        }
+        self.forget_presence(peer_id);
+        let since = Instant::now();
+        self.away.insert(peer_id.to_vec(), since);
+        Some(since)
+    }
+
+    pub fn is_away(&self, peer_id: &[u8]) -> bool {
+        self.away.contains_key(peer_id)
+    }
+
+    /// Who has been away longest, for a full session that has somebody new at the door.
+    fn longest_away(&self) -> Option<Vec<u8>> {
+        self.away
+            .iter()
+            .min_by_key(|(_, since)| **since)
+            .map(|(peer_id, _)| peer_id.clone())
+    }
+
+    fn forget_presence(&mut self, peer_id: &[u8]) {
         if self.presence.remove(peer_id).is_some() {
             self.presence_epoch = self.presence_epoch.saturating_add(1);
         }
+    }
+
+    pub fn remove_member(&mut self, peer_id: &[u8]) -> Result<MembershipChange, CoordinatorError> {
+        let invalidated = self.state.remove_member(peer_id)?;
+        self.away.remove(peer_id);
+        self.prune_agent_rosters();
+        self.forget_presence(peer_id);
         self.membership_change(peer_id.to_vec(), MembershipEvent::Left, invalidated)
     }
 
@@ -3305,6 +3352,26 @@ impl SharedLayoutHost {
         self.peers.lock().map(|peers| peers.len()).unwrap_or(0)
     }
 
+    /// Whether the layout lists somebody who is neither attached here nor known to be away.
+    pub fn has_unaccounted_members(&self) -> bool {
+        let me = self.host.ticket().endpoint_addr().id.as_bytes();
+        let (Ok(coordinator), Ok(peers)) = (self.coordinator.lock(), self.peers.lock()) else {
+            return false;
+        };
+        coordinator.state.members().iter().any(|member| {
+            member.peer_id != me
+                && !peers.contains_key(&member.peer_id)
+                && !coordinator.is_away(&member.peer_id)
+        })
+    }
+
+    /// Whether this member's link died and its place is being kept.
+    pub fn is_away(&self, peer_id: &[u8]) -> bool {
+        self.coordinator
+            .lock()
+            .is_ok_and(|coordinator| coordinator.is_away(peer_id))
+    }
+
     /// Drop every member's control stream, on the way to giving the role up.
     ///
     /// Called by a coordinator that was isolated long enough for the room to elect somebody
@@ -3312,6 +3379,9 @@ impl SharedLayoutHost {
     /// and leaving those streams open would let it keep sealing entries onto a ledger the
     /// session has already moved past.
     pub fn disconnect_peers(&self) {
+        if let Ok(mut coordinator) = self.coordinator.lock() {
+            coordinator.away.clear();
+        }
         let peers = match self.peers.lock() {
             Ok(mut peers) => std::mem::take(&mut *peers),
             Err(_) => return,
@@ -3337,12 +3407,23 @@ impl SharedLayoutHost {
 
     /// Take a member that left, and the panes that went with it, out of the layout.
     pub fn remove_departed(&self, peer_id: &[u8]) {
-        let departure = (
-            Arc::clone(&self.coordinator),
-            self.host.ticket().endpoint_addr().id.as_bytes().to_vec(),
-            self.pane_server.clone(),
+        disconnect_or_remove(
+            &self.peers,
+            Some(&self.departure(None)),
+            peer_id,
+            Ended::Left,
         );
-        disconnect_or_remove(&self.peers, Some(&departure), peer_id);
+    }
+
+    /// What ending one member's control stream needs. `connection` is the stream's own, when
+    /// there is one, so that a late ending is not taken for the end of a newer one.
+    fn departure(&self, connection: Option<Connection>) -> CoordinatorDeparture {
+        CoordinatorDeparture {
+            coordinator: Arc::clone(&self.coordinator),
+            coordinator_peer_id: self.host.ticket().endpoint_addr().id.as_bytes().to_vec(),
+            pane_server: self.pane_server.clone(),
+            connection,
+        }
     }
 
     pub fn address_ready(&self) -> bool {
@@ -3723,6 +3804,7 @@ impl SharedLayoutHost {
         envelope: Envelope,
     ) -> Result<JoinReceipt, SessionError> {
         let mut admitted_peer_id = None;
+        let mut returning = false;
         let result = async {
             // The roster decides before the handshake can welcome anybody. A revoked key is
             // turned away whatever the lock says -- that is what makes revoking durable
@@ -3760,12 +3842,22 @@ impl SharedLayoutHost {
             // below enforces the same limit, but only after `Welcome` has gone out --
             // so an over-cap peer was being told it was admitted and then dropped, and
             // all it could report was a lost connection.
-            if self
-                .coordinator
-                .lock()
-                .map_err(|_| SessionError::PeerTask)?
-                .is_full_for(connection.remote_id().as_bytes())
-            {
+            let (mut full, longest_away) = {
+                let coordinator = self
+                    .coordinator
+                    .lock()
+                    .map_err(|_| SessionError::PeerTask)?;
+                (
+                    coordinator.is_full_for(connection.remote_id().as_bytes()),
+                    coordinator.longest_away(),
+                )
+            };
+            // Somebody here now comes before a place kept for somebody who may not be back.
+            if full && let Some(away) = longest_away {
+                self.remove_departed(&away);
+                full = false;
+            }
+            if full {
                 self.host
                     .refuse_join(join_writer, LayoutRejectReason::Limit)
                     .await?;
@@ -3781,6 +3873,7 @@ impl SharedLayoutHost {
                     .coordinator
                     .lock()
                     .map_err(|_| SessionError::PeerTask)?;
+                returning = coordinator_guard.has_member(&receipt.admitted_peer_id);
                 let membership = coordinator_guard.admit_with_identity(
                     receipt.admitted_peer_id.clone(),
                     receipt.endpoint_addr.clone(),
@@ -3857,10 +3950,14 @@ impl SharedLayoutHost {
             let (mailbox, receivers) = ControlMailbox::new();
             let peer = ControlPeer::pending_reader(mailbox.clone(), connection.clone());
             let reader_abort = peer.reader_abort.clone();
-            self.peers
+            let replaced = self
+                .peers
                 .lock()
                 .map_err(|_| SessionError::PeerTask)?
                 .insert(peer_id.clone(), peer);
+            if let Some(replaced) = replaced {
+                replaced.shutdown();
+            }
             let snapshot = self
                 .coordinator
                 .lock()
@@ -3909,10 +4006,8 @@ impl SharedLayoutHost {
             let reader_task = tokio::spawn(layout_host_reader_task(
                 reader,
                 peer_id,
-                self.host.ticket().endpoint_addr().id.as_bytes().to_vec(),
-                self.coordinator.clone(),
+                self.departure(Some(connection.clone())),
                 self.peers.clone(),
-                self.pane_server.clone(),
                 self.reservation_timeout,
                 self.fleet_invites.clone(),
                 self.own_rejects.clone(),
@@ -3925,11 +4020,7 @@ impl SharedLayoutHost {
                 receivers,
                 receipt.admitted_peer_id.clone(),
                 self.peers.clone(),
-                Some((
-                    self.coordinator.clone(),
-                    self.host.ticket().endpoint_addr().id.as_bytes().to_vec(),
-                    self.pane_server.clone(),
-                )),
+                Some(self.departure(Some(connection.clone()))),
             ));
             Ok(receipt)
         }
@@ -3938,12 +4029,14 @@ impl SharedLayoutHost {
             if let Some(peer_id) = admitted_peer_id {
                 disconnect_or_remove(
                     &self.peers,
-                    Some(&(
-                        self.coordinator.clone(),
-                        self.host.ticket().endpoint_addr().id.as_bytes().to_vec(),
-                        self.pane_server.clone(),
-                    )),
+                    Some(&self.departure(Some(connection.clone()))),
                     &peer_id,
+                    // One that had a place before this attempt keeps it.
+                    if returning {
+                        Ended::WentQuiet
+                    } else {
+                        Ended::Left
+                    },
                 );
             }
             // Close with the reason attached, so a refused peer can say why it was
@@ -4269,22 +4362,87 @@ fn remove_control_peer(peers: &Arc<Mutex<BTreeMap<Vec<u8>, ControlPeer>>>, peer_
     }
 }
 
-type CoordinatorDeparture = (Arc<Mutex<LayoutCoordinator>>, Vec<u8>, PaneServer);
+#[derive(Clone)]
+struct CoordinatorDeparture {
+    coordinator: Arc<Mutex<LayoutCoordinator>>,
+    coordinator_peer_id: Vec<u8>,
+    pane_server: PaneServer,
+    connection: Option<Connection>,
+}
+
+/// Why a member's control stream is over.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Ended {
+    /// It said goodbye, or broke the protocol. Its panes go with it.
+    Left,
+    /// Its link died, or it fell too far behind and was cut off. It may dial again.
+    WentQuiet,
+}
+
+impl Ended {
+    /// A peer that leaves closes its connection, and that close reaches us. Every other
+    /// ending is the network's doing, or our own.
+    fn from_close(reason: Option<ConnectionError>) -> Option<Self> {
+        Some(match reason? {
+            ConnectionError::ApplicationClosed(_) => Self::Left,
+            _ => Self::WentQuiet,
+        })
+    }
+}
 
 fn disconnect_or_remove(
     peers: &Arc<Mutex<BTreeMap<Vec<u8>, ControlPeer>>>,
-    coordinator: Option<&CoordinatorDeparture>,
+    departure: Option<&CoordinatorDeparture>,
     peer_id: &[u8],
+    ended: Ended,
 ) {
-    let Some((coordinator, coordinator_peer_id, pane_server)) = coordinator else {
+    let Some(departure) = departure else {
         remove_control_peer(peers, peer_id);
         return;
     };
+    let CoordinatorDeparture {
+        coordinator,
+        coordinator_peer_id,
+        pane_server,
+        connection,
+    } = departure;
     let Ok(mut coordinator) = coordinator.lock() else {
         remove_control_peer(peers, peer_id);
         return;
     };
+    // The member may be back on a newer connection before the old one is given up on.
+    if let Some(connection) = connection
+        && let Ok(peers) = peers.lock()
+        && peers
+            .get(peer_id)
+            .and_then(|peer| peer.connection.as_ref())
+            .is_some_and(|current| current.stable_id() != connection.stable_id())
+    {
+        return;
+    }
     remove_control_peer(peers, peer_id);
+    if ended == Ended::WentQuiet {
+        if !coordinator.is_away(peer_id)
+            && let Some(since) = coordinator.mark_away(peer_id)
+        {
+            tokio::spawn(remove_if_still_away(
+                peers.clone(),
+                departure.clone(),
+                peer_id.to_vec(),
+                since,
+                coordinator.away_grace,
+            ));
+            // Nobody is looking at a pane from a machine that is not answering.
+            broadcast_presence(
+                peers,
+                coordinator_envelope(
+                    coordinator_peer_id,
+                    envelope::Body::PresenceRoster(coordinator.presence_roster()),
+                ),
+            );
+        }
+        return;
+    }
     if let Ok(change) = coordinator.remove_member(peer_id) {
         if let Some(state) = change.commit.state.as_ref() {
             let _ = pane_server.replace_roster_from_layout(state);
@@ -4306,6 +4464,25 @@ fn disconnect_or_remove(
                 ),
             );
         }
+    }
+}
+
+/// Give up on a member that went quiet, unless it came back in the meantime.
+async fn remove_if_still_away(
+    peers: Arc<Mutex<BTreeMap<Vec<u8>, ControlPeer>>>,
+    mut departure: CoordinatorDeparture,
+    peer_id: Vec<u8>,
+    since: Instant,
+    grace: Duration,
+) {
+    tokio::time::sleep(grace).await;
+    let expired = departure
+        .coordinator
+        .lock()
+        .is_ok_and(|coordinator| coordinator.away.get(&peer_id) == Some(&since));
+    if expired {
+        departure.connection = None;
+        disconnect_or_remove(&peers, Some(&departure), &peer_id, Ended::Left);
     }
 }
 
@@ -4449,16 +4626,16 @@ async fn layout_peer_writer_task<W>(
     W: ControlFrameSink + 'static,
 {
     let Some(initial) = initial_rx.recv().await else {
-        disconnect_or_remove(&peers, coordinator.as_ref(), &peer_id);
+        writer_ended(&peers, coordinator.as_ref(), &peer_id);
         return;
     };
     if !writer.write_control(&initial).await {
-        disconnect_or_remove(&peers, coordinator.as_ref(), &peer_id);
+        writer_ended(&peers, coordinator.as_ref(), &peer_id);
         return;
     }
     while let Ok(initial) = initial_rx.try_recv() {
         if !writer.write_control(&initial).await {
-            disconnect_or_remove(&peers, coordinator.as_ref(), &peer_id);
+            writer_ended(&peers, coordinator.as_ref(), &peer_id);
             return;
         }
     }
@@ -4572,10 +4749,23 @@ async fn layout_peer_writer_task<W>(
             continue;
         };
         if !writer.write_control(&next.envelope).await {
-            disconnect_or_remove(&peers, coordinator.as_ref(), &peer_id);
+            writer_ended(&peers, coordinator.as_ref(), &peer_id);
             return;
         }
     }
+}
+
+/// A write that failed on a connection nobody closed is one that timed out.
+fn writer_ended(
+    peers: &Arc<Mutex<BTreeMap<Vec<u8>, ControlPeer>>>,
+    departure: Option<&CoordinatorDeparture>,
+    peer_id: &[u8],
+) {
+    let reason = departure
+        .and_then(|departure| departure.connection.as_ref())
+        .and_then(Connection::close_reason);
+    let ended = Ended::from_close(reason).unwrap_or(Ended::WentQuiet);
+    disconnect_or_remove(peers, departure, peer_id, ended);
 }
 
 async fn layout_member_writer_task(
@@ -4677,14 +4867,18 @@ async fn layout_member_reader_task(
 async fn layout_host_reader_task(
     mut reader: crate::transport::FrameReader,
     peer_id: Vec<u8>,
-    coordinator_peer_id: Vec<u8>,
-    coordinator: Arc<Mutex<LayoutCoordinator>>,
+    departure: CoordinatorDeparture,
     peers: Arc<Mutex<BTreeMap<Vec<u8>, ControlPeer>>>,
-    pane_server: PaneServer,
     reservation_timeout: Duration,
     fleet_invites: FleetInviteQueue,
     own_rejects: OwnRejectQueue,
 ) {
+    let CoordinatorDeparture {
+        coordinator,
+        coordinator_peer_id,
+        pane_server,
+        connection,
+    } = departure.clone();
     while let Ok(Some(envelope)) = reader.read_next().await {
         if envelope.sender_peer_id != peer_id {
             break;
@@ -4829,11 +5023,10 @@ async fn layout_host_reader_task(
             _ => break,
         }
     }
-    disconnect_or_remove(
-        &peers,
-        Some(&(coordinator, coordinator_peer_id, pane_server)),
-        &peer_id,
-    );
+    // A stream that stopped on a connection still open is a peer breaking the protocol.
+    let reason = connection.as_ref().and_then(Connection::close_reason);
+    let ended = Ended::from_close(reason).unwrap_or(Ended::Left);
+    disconnect_or_remove(&peers, Some(&departure), &peer_id, ended);
 }
 
 async fn reservation_expiry_task(
@@ -5492,6 +5685,157 @@ mod control_queue_tests {
     use super::*;
     use crate::protocol::{AgentRosterEntry, AgentRosterState};
     use tokio::sync::oneshot;
+
+    async fn loopback_transport() -> Transport {
+        let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .relay_mode(iroh::RelayMode::Disabled)
+            .clear_ip_transports()
+            .bind_addr((std::net::Ipv4Addr::LOCALHOST, 0))
+            .expect("localhost address")
+            .alpns(vec![crate::transport::ALPN.to_vec()])
+            .bind()
+            .await
+            .expect("loopback endpoint");
+        Transport::from_endpoint(endpoint)
+    }
+
+    /// Wait until the coordinator holds `peer_id`'s control stream, and hand it over.
+    async fn attached_connection(host: &SharedLayoutHost, peer_id: &[u8]) -> Connection {
+        for _ in 0..400 {
+            let connection = host
+                .peers
+                .lock()
+                .unwrap()
+                .get(peer_id)
+                .and_then(|peer| peer.connection.clone());
+            if let Some(connection) = connection {
+                return connection;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the member never attached");
+    }
+
+    fn is_member(host: &SharedLayoutHost, peer_id: &[u8]) -> bool {
+        host.coordinator.lock().unwrap().has_member(peer_id)
+    }
+
+    /// Issue #152: a guest's panes were closed after thirty seconds without a network.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_member_whose_link_died_keeps_its_place_until_the_grace_runs_out() {
+        let host = SharedLayoutHost::new(
+            HostSession::from_transport(loopback_transport().await).expect("host session"),
+            24,
+            80,
+        )
+        .expect("shared host");
+        let dispatcher = host
+            .incoming_dispatcher(host.pane_server())
+            .expect("dispatcher");
+        let dispatcher = tokio::spawn(async move { dispatcher.accept_loop().await });
+        let transport = loopback_transport().await;
+        let peer_id = transport.endpoint_id().as_bytes().to_vec();
+        let first = join_layout(transport.clone(), host.ticket().clone())
+            .await
+            .expect("member joins");
+        let old = attached_connection(&host, &peer_id).await;
+
+        disconnect_or_remove(
+            &host.peers,
+            Some(&host.departure(Some(old.clone()))),
+            &peer_id,
+            Ended::WentQuiet,
+        );
+        assert!(is_member(&host, &peer_id), "its place is kept");
+        assert!(host.is_away(&peer_id));
+        assert!(
+            !host.has_unaccounted_members(),
+            "one known to be away must not freeze the host"
+        );
+
+        let second = join_layout(transport.clone(), host.ticket().clone())
+            .await
+            .expect("member comes back");
+        let new = attached_connection(&host, &peer_id).await;
+        assert!(!host.is_away(&peer_id));
+
+        // The old connection can be given up on after the member is already back.
+        for ended in [Ended::WentQuiet, Ended::Left] {
+            disconnect_or_remove(
+                &host.peers,
+                Some(&host.departure(Some(old.clone()))),
+                &peer_id,
+                ended,
+            );
+            assert!(is_member(&host, &peer_id));
+            assert!(!host.is_away(&peer_id));
+            assert_eq!(host.connected_peers(), 1);
+        }
+
+        host.coordinator.lock().unwrap().away_grace = Duration::from_millis(100);
+        disconnect_or_remove(
+            &host.peers,
+            Some(&host.departure(Some(new))),
+            &peer_id,
+            Ended::WentQuiet,
+        );
+        assert!(is_member(&host, &peer_id));
+        for _ in 0..200 {
+            if !is_member(&host, &peer_id) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            !is_member(&host, &peer_id),
+            "one that stays away is let go of"
+        );
+        drop((first, second));
+        dispatcher.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_member_that_says_goodbye_is_removed_at_once() {
+        let host = SharedLayoutHost::new(
+            HostSession::from_transport(loopback_transport().await).expect("host session"),
+            24,
+            80,
+        )
+        .expect("shared host");
+        let dispatcher = host
+            .incoming_dispatcher(host.pane_server())
+            .expect("dispatcher");
+        let dispatcher = tokio::spawn(async move { dispatcher.accept_loop().await });
+        let transport = loopback_transport().await;
+        let peer_id = transport.endpoint_id().as_bytes().to_vec();
+        let member = join_layout(transport.clone(), host.ticket().clone())
+            .await
+            .expect("member joins");
+        attached_connection(&host, &peer_id).await;
+        member.disconnect_control();
+        for _ in 0..200 {
+            if !is_member(&host, &peer_id) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!is_member(&host, &peer_id));
+        dispatcher.abort();
+    }
+
+    /// A peer's close is a goodbye. A timeout is not, whoever reports it.
+    #[test]
+    fn only_a_close_from_the_peer_counts_as_leaving() {
+        assert_eq!(
+            Ended::from_close(Some(ConnectionError::TimedOut)),
+            Some(Ended::WentQuiet)
+        );
+        assert_eq!(
+            Ended::from_close(Some(ConnectionError::Reset)),
+            Some(Ended::WentQuiet)
+        );
+        assert_eq!(Ended::from_close(None), None);
+    }
 
     /// Issue #153: a guest's paste past the frame limit never arrived.
     #[test]
