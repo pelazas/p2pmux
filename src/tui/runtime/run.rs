@@ -68,6 +68,7 @@ impl SharedLayoutRuntime {
                         request,
                         self.invite.ticket.as_deref(),
                         self.invite.code.as_deref(),
+                        self.invite.code_pending,
                     ));
                 }
                 if let Some(command) = self.tui.take_update_copy_request() {
@@ -243,6 +244,7 @@ impl SharedLayoutRuntime {
                         ShareView {
                             code: self.invite.code.as_deref(),
                             ticket: self.invite.ticket.as_deref(),
+                            code_pending: self.invite.code_pending,
                             notice: self.share_notice.as_deref(),
                         },
                         link.as_deref(),

@@ -486,6 +486,7 @@ pub fn run_on(
     // and a member's node has none to send.
     let mut share_ticket: Option<String> = None;
     let mut share_code: Option<String> = None;
+    let mut share_code_pending = false;
     let mut share_notice: Option<String> = None;
     let mut pending_wake = None;
     let mut early_input = VecDeque::new();
@@ -537,6 +538,7 @@ pub fn run_on(
                         pane_id,
                         ticket: next_ticket,
                         code: next_code,
+                        code_pending: next_code_pending,
                         ..
                     } => {
                         let apply_started = Instant::now();
@@ -588,6 +590,7 @@ pub fn run_on(
                         local_peer_id = next_local_peer_id;
                         share_ticket = next_ticket;
                         share_code = next_code;
+                        share_code_pending = next_code_pending;
                         if let Some(tui) = tui.as_mut() {
                             tui.set_home_viewport_for(terminal.size()?.into());
                             // The machine list needs to know which row is the
@@ -915,6 +918,7 @@ pub fn run_on(
                         ShareView {
                             ticket: share_ticket.as_deref(),
                             code: share_code.as_deref(),
+                            code_pending: share_code_pending,
                             notice: share_notice.as_deref(),
                         },
                         Some(&local_peer_id),
@@ -1033,6 +1037,7 @@ pub fn run_on(
                                 request,
                                 share_ticket.as_deref(),
                                 share_code.as_deref(),
+                                share_code_pending,
                             ));
                         }
                         if let Some(command) = tui.take_update_copy_request() {

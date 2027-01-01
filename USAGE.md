@@ -37,8 +37,8 @@ firenze    coordinator  7REWA-P3QEQ  12m
 firenze-2  member       -            11m
 ```
 
-`CODE` is `-` for a session you joined rather than created, and for a coordinator that started
-while the rendezvous was unreachable and so has only a ticket. `p2pmux --version` reports the
+`CODE` is `-` for a session you joined rather than created, for the first few seconds of a new one,
+and for a coordinator that could not reach the rendezvous and so has only a ticket. `p2pmux --version` reports the
 build, which is the first thing to put in a bug report.
 
 Every `create` automatically receives a memorable world-city session name such as `tokyo` or

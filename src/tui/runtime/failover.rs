@@ -309,8 +309,7 @@ impl SharedLayoutRuntime {
         if let SharedControl::Host(host) = previous {
             host.disconnect_peers();
         }
-        self.invite.ticket = None;
-        self.invite.code = None;
+        self.invite = Default::default();
         self.retire_published_code();
         self.pending_role_persist = Some(super::RolePersist {
             coordinating: false,
@@ -328,6 +327,7 @@ impl SharedLayoutRuntime {
         };
         let mut host = host.clone();
         let ticket = host.ticket().clone();
+        self.invite.code_pending = true;
         let sender = self.code_tx.clone();
         self.runtime.spawn(async move {
             let ticket = host
@@ -361,6 +361,7 @@ impl SharedLayoutRuntime {
     /// works, and the share panel says there is no code instead of showing a dead one.
     fn publish_new_code(&mut self, ticket: String) {
         self.retire_published_code();
+        self.invite.code_pending = true;
         let sender = self.code_tx.clone();
         self.runtime.spawn(async move {
             if let Ok(ticket) = ticket.parse::<JoinTicket>() {
@@ -400,6 +401,7 @@ impl SharedLayoutRuntime {
                 host.set_ticket(ticket.clone());
             }
             self.invite.ticket = Some(ticket.to_string());
+            self.invite.code_pending = false;
             self.pending_role_persist = Some(super::RolePersist {
                 coordinating: true,
                 ticket: self.invite.ticket.clone(),

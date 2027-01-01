@@ -61,7 +61,15 @@ pub(in crate::tui) fn render_share_modal(
                     Style::default().fg(theme.agent_overlay_warm),
                 ));
             }
-            // No code means the rendezvous was unreachable when the session started. The ticket
+            (Some(_), None) if share.code_pending => {
+                lines.push(Line::styled("Getting a short code…", label));
+                lines.push(Line::raw(""));
+                lines.push(Line::styled(
+                    "It appears here in a few seconds.",
+                    Style::default().fg(theme.agent_overlay_foreground),
+                ));
+            }
+            // Publishing one was tried and failed: the rendezvous is unreachable. The ticket
             // is then the only invite, so it earns the space the code would have had.
             (Some(ticket), None) => {
                 lines.push(Line::styled(
@@ -167,6 +175,7 @@ pub(in crate::tui) fn render_share_modal(
         share_help(
             share.ticket.is_some(),
             share.code.is_some(),
+            share.code_pending,
             help.width.saturating_sub(1),
         ),
     );
@@ -216,7 +225,12 @@ pub(in crate::tui) fn render_add_machine_modal(
     let mut lines: Vec<Line> = Vec::new();
     // The code resolves to the ticket, so it is the invite when there is one
     // and the ticket stands in when the rendezvous service was unreachable.
+    let waiting_for_code = share.code.is_none() && share.code_pending;
     match share.code.or(share.ticket) {
+        Some(_) if waiting_for_code => lines.push(Line::styled(
+            format!("{} getting a code for it…", waiting_glyph(animation_phase)),
+            label,
+        )),
         Some(invite) => {
             lines.push(Line::styled("On the machine you want to add, run:", label));
             lines.push(Line::raw(""));
@@ -313,7 +327,7 @@ pub(in crate::tui) fn render_add_machine_modal(
         help.y,
         help.right(),
         add_machine_help(
-            share.code.is_some() || share.ticket.is_some(),
+            !waiting_for_code && (share.code.is_some() || share.ticket.is_some()),
             help.width.saturating_sub(1),
         ),
     );
@@ -538,7 +552,9 @@ mod tests {
 
     use ratatui::{Terminal, backend::TestBackend};
 
+    use super::{render_add_machine_modal, render_share_modal};
     use crate::{
+        config::UiTheme,
         layout::{Node, Tab},
         tui::{
             ModalState, MultiPaneTui, PaneViewState, RenamePrompt, RenameTarget, ShareView,
@@ -705,6 +721,7 @@ mod tests {
                     ShareView {
                         code: Some("4KP7Q-M2XRW"),
                         ticket: Some("p2pmux-v3:TICKETVALUE"),
+                        code_pending: false,
                         notice: Some("✓ copied join command"),
                     },
                     None,
@@ -732,6 +749,34 @@ mod tests {
         // The person this line is pasted to does not have p2pmux yet — that is
         // what being invited means — so the panel says where to get it.
         assert!(rendered.contains("curl -fsSL https://p2pmux.com/install.sh | sh"));
+    }
+
+    /// Issue #151: for the first seconds of every session the panel said the rendezvous was
+    /// unreachable and offered the invite that never expires, while the code was on its way.
+    #[test]
+    fn a_code_still_being_published_is_not_reported_as_an_outage() {
+        let theme = UiTheme::default();
+        for (code_pending, outage) in [(true, false), (false, true)] {
+            let share = ShareView {
+                code: None,
+                ticket: Some("p2pmux-v3:TICKETVALUE"),
+                code_pending,
+                notice: None,
+            };
+            let draw = |panel: &dyn Fn(&mut ratatui::Frame<'_>)| {
+                let mut terminal = Terminal::new(TestBackend::new(100, 30)).expect("terminal");
+                terminal.draw(|frame| panel(frame)).expect("draw");
+                terminal.backend().to_string()
+            };
+            for drawn in [
+                draw(&|frame| render_share_modal(frame, &theme, share)),
+                draw(&|frame| render_add_machine_modal(frame, &theme, share, None, 0)),
+            ] {
+                assert_eq!(drawn.contains("p2pmux-v3:TICKETVALUE"), outage, "{drawn}");
+                assert_eq!(drawn.contains("etting a"), code_pending, "{drawn}");
+                assert!(drawn.contains("CLOSE"), "{drawn}");
+            }
+        }
     }
 
     /// The panel truncates from the bottom, so on a terminal too short for all
@@ -762,6 +807,7 @@ mod tests {
                         ShareView {
                             code: Some("4KP7Q-M2XRW"),
                             ticket: Some("p2pmux-v3:TICKETVALUE"),
+                            code_pending: false,
                             notice: None,
                         },
                         None,
@@ -817,6 +863,7 @@ mod tests {
                     ShareView {
                         code: None,
                         ticket: Some("p2pmux-v3:TICKETVALUE"),
+                        code_pending: false,
                         notice: None,
                     },
                     None,
@@ -855,6 +902,7 @@ mod tests {
                     ShareView {
                         code: Some("4KP7Q-M2XRW"),
                         ticket: Some("p2pmux-v3:TICKETVALUE"),
+                        code_pending: false,
                         notice: None,
                     },
                     None,

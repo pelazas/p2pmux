@@ -3061,13 +3061,32 @@ fn print_join_ticket(session: Option<String>) -> Result<(), Box<dyn Error>> {
     print_invite(&ticket)
 }
 
+/// How long after a session starts its code may still be on its way.
+const CODE_PUBLISH_SECS: u64 = 15;
+
 /// Print the short join code for a session hosted on this machine.
 ///
 /// The code needs the rendezvous service to have accepted it, so unlike the ticket this can
 /// legitimately not exist for a live session — say which of the two it is rather than making
 /// the caller guess.
 fn print_join_code(session: Option<String>) -> Result<(), Box<dyn Error>> {
-    let descriptor = hosted_session(session)?;
+    let mut descriptor = hosted_session(session)?;
+    // A session serves its terminal before its code is published. Asked in those first seconds,
+    // wait for the code rather than blame a service that has not been heard from.
+    let started = Instant::now();
+    while descriptor.ticket.is_some()
+        && descriptor.join_code.is_none()
+        && crate::pairing::now_unix().saturating_sub(descriptor.created_at) < CODE_PUBLISH_SECS
+        && started.elapsed() < Duration::from_secs(CODE_PUBLISH_SECS)
+    {
+        std::thread::sleep(Duration::from_millis(200));
+        let id = descriptor.id.clone();
+        descriptor = crate::session_store::SessionStore::for_current_user()?
+            .list_live()?
+            .into_iter()
+            .find(|session| session.id == id)
+            .ok_or(CliError("that session ended"))?;
+    }
     if descriptor.ticket.is_none() {
         return Err(CliError(
             "that session was joined, not created here, so this machine holds no code for it",
@@ -3075,7 +3094,7 @@ fn print_join_code(session: Option<String>) -> Result<(), Box<dyn Error>> {
         .into());
     }
     let code = descriptor.join_code.ok_or(CliError(
-        "that session has no code; the rendezvous service was unreachable when it started, so share the ticket instead",
+        "that session has no code; the rendezvous service could not be reached, so share the ticket instead",
     ))?;
     print_invite(&code)
 }

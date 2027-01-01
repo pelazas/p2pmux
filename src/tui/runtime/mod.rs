@@ -228,6 +228,7 @@ impl SharedLayoutRuntime {
             Invite {
                 ticket: Some(ticket),
                 code,
+                code_pending: false,
             },
             runtime,
         )
@@ -424,6 +425,10 @@ impl SharedLayoutRuntime {
 
     pub(crate) fn share_code(&self) -> Option<&str> {
         self.invite.code.as_deref()
+    }
+
+    pub(crate) fn share_code_pending(&self) -> bool {
+        self.invite.code_pending
     }
 
     /// Current operator-facing status, empty when there is nothing to report.
@@ -627,7 +632,12 @@ mod tests {
         {
             panic!("ticket-only publication queued");
         }
+        runtime.invite.code_pending = true;
         assert!(runtime.drain_published_codes());
+        assert!(
+            !runtime.invite.code_pending,
+            "a publish that failed is over, not still on its way"
+        );
 
         let crate::tui::pane::control::SharedControl::Host(host) = &runtime.control else {
             panic!("the runtime is still hosting");
