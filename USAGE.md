@@ -290,7 +290,8 @@ then `X`.
 
 The tab bar's right edge reports the session's connectivity: `direct 55ms` when traffic is
 peer-to-peer, `relayed 120ms` when it is going through a relay server, and `×N` when more than one
-peer is connected. The number shown is always the worst path, since one peer stuck on a relay is
+peer is connected. A member who detached stops counting, unless a pane here is running on their
+machine. The number shown is always the worst path, since one peer stuck on a relay is
 the thing worth noticing. `locked · direct 55ms` when the session is locked.
 
 Nested ratio-controlled splits go four deep, at most 8 panes per tab and at most 9 tabs. Each pane
