@@ -13,7 +13,9 @@ use ratatui::layout::Rect;
 
 use crate::{
     agent_detect::cwd_for_pid,
-    layout::{Axis, MAX_TABS, NewPanePosition, PaneId},
+    layout::{
+        Axis, LayoutSnapshot, MAX_PANES_PER_TAB, MAX_SPLIT_DEPTH, MAX_TABS, NewPanePosition, PaneId,
+    },
     protocol::{
         CreatePane, CreateTab, DeletePane, DeleteTab, LayoutRejectReason, LayoutRequest,
         MarkPaneExited, NewPanePosition as ProtocolNewPanePosition, PaneDescriptor, PaneFailed,
@@ -24,7 +26,7 @@ use crate::{
     },
     tui::{
         UiIntent,
-        geometry::{area_from_terminal_size, grid_for_pane},
+        geometry::{area_from_terminal_size, grid_for_pane, visible_leaf_panes},
         pane::{
             control::{PendingCreate, SharedControl},
             local::SharedLocalPane,
@@ -705,6 +707,7 @@ impl SharedLayoutRuntime {
             grid_rows,
             grid_cols,
             cwd,
+            split: pane.as_ref().map(|(target_pane_id, ..)| *target_pane_id),
             command: command.clone(),
             hosted_here,
             target_name,
@@ -874,6 +877,7 @@ impl SharedLayoutRuntime {
                 grid_rows: u16::try_from(reservation.grid_rows).unwrap_or_default(),
                 grid_cols: u16::try_from(reservation.grid_cols).unwrap_or_default(),
                 cwd: None,
+                split: None,
                 command: reservation.command.clone(),
                 hosted_here: true,
                 target_name: String::new(),
@@ -1059,6 +1063,13 @@ impl SharedLayoutRuntime {
             .pending_create
             .as_ref()
             .filter(|pending| pending.request_id == request_id);
+        if let Some(notice) = limit_sentence(
+            reason,
+            self.tui.snapshot(),
+            pending.map(|pending| pending.split),
+        ) {
+            return notice;
+        }
         rejection_sentence(
             reason,
             request_id,
@@ -1125,6 +1136,51 @@ impl SharedLayoutRuntime {
     }
 }
 
+/// Which limit a request met, and what to do about it.
+///
+/// The coordinator answers every one of them with the same reason, so it is
+/// worked out here, from the layout this request was made against. `create` is
+/// the request when it asked for a pane, and the pane it wanted split when it
+/// was not for a tab.
+fn limit_sentence(
+    reason: i32,
+    layout: &LayoutSnapshot,
+    create: Option<Option<PaneId>>,
+) -> Option<String> {
+    match LayoutRejectReason::try_from(reason) {
+        Ok(LayoutRejectReason::Limit) => {
+            let Some(target) = create? else {
+                return Some(tab_limit_sentence());
+            };
+            let tab = layout
+                .tabs
+                .iter()
+                .find(|tab| tab.root.leaf_depth(target).is_some())?;
+            Some(
+                if visible_leaf_panes(&tab.root).len() >= MAX_PANES_PER_TAB {
+                    format!(
+                        "a tab holds at most {MAX_PANES_PER_TAB} panes: open a tab with Ctrl+T, n"
+                    )
+                } else {
+                    format!(
+                        "pane #{target} is already {MAX_SPLIT_DEPTH} splits deep: split another pane"
+                    )
+                },
+            )
+        }
+        Ok(LayoutRejectReason::LastPaneOrTab) => Some(String::from(if layout.tabs.len() > 1 {
+            "this is the tab's only pane: close the tab with Ctrl+T, x"
+        } else {
+            "this is the only tab: end the session with Ctrl+Q, k"
+        })),
+        _ => None,
+    }
+}
+
+fn tab_limit_sentence() -> String {
+    format!("tab limit ({MAX_TABS}) reached: close a tab")
+}
+
 /// The sentence a refused layout request gets.
 ///
 /// The three that can happen to a terminal asked for on another machine get
@@ -1154,17 +1210,69 @@ fn rejection_sentence(reason: i32, request_id: u64, machine: &str, command: &[St
         Ok(LayoutRejectReason::ReservationFailure) => {
             format!("{machine} did not answer in time")
         }
-        Ok(LayoutRejectReason::TabLimit) => {
-            format!("tab limit ({MAX_TABS}) reached: close a tab")
-        }
+        Ok(LayoutRejectReason::TabLimit) => tab_limit_sentence(),
         _ => format!("layout request {request_id} rejected"),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::rejection_sentence;
-    use crate::protocol::LayoutRejectReason;
+    use super::{limit_sentence, rejection_sentence};
+    use crate::{
+        layout::{Axis, Node},
+        protocol::LayoutRejectReason,
+        tui::test_support::split_layout,
+    };
+
+    fn split(first: Node, second: Node) -> Node {
+        Node::Split {
+            axis: Axis::LeftRight,
+            first_share_bps: 5_000,
+            first: Box::new(first),
+            second: Box::new(second),
+        }
+    }
+
+    /// Issue #170: every limit said `layout request 13 rejected`.
+    #[test]
+    fn each_limit_says_which_one_it_is_and_what_to_do() {
+        let limit = LayoutRejectReason::Limit as i32;
+        let last = LayoutRejectReason::LastPaneOrTab as i32;
+        let leaf = |pane_id| Node::Leaf { pane_id };
+        let mut deep = split_layout();
+        deep.tabs[0].root = (2..=5)
+            .rev()
+            .fold(leaf(6), |inner, pane_id| split(leaf(pane_id), inner));
+        assert_eq!(
+            limit_sentence(limit, &deep, Some(Some(6))).as_deref(),
+            Some("pane #6 is already 4 splits deep: split another pane")
+        );
+        let mut full = split_layout();
+        full.tabs[0].root = (2..=8).fold(leaf(1), |inner, pane_id| split(inner, leaf(pane_id)));
+        assert_eq!(
+            limit_sentence(limit, &full, Some(Some(1))).as_deref(),
+            Some("a tab holds at most 8 panes: open a tab with Ctrl+T, n")
+        );
+        assert_eq!(
+            limit_sentence(limit, &full, Some(None)).as_deref(),
+            Some("tab limit (9) reached: close a tab")
+        );
+        // Nothing here asked for a pane, so there is nothing to say about one.
+        assert_eq!(limit_sentence(limit, &full, None), None);
+
+        let mut one_tab = split_layout();
+        one_tab.tabs.truncate(1);
+        assert_eq!(
+            limit_sentence(last, &one_tab, None).as_deref(),
+            Some("this is the only tab: end the session with Ctrl+Q, k")
+        );
+        let mut two_tabs = one_tab.clone();
+        two_tabs.tabs.push(one_tab.tabs[0].clone());
+        assert_eq!(
+            limit_sentence(last, &two_tabs, None).as_deref(),
+            Some("this is the tab's only pane: close the tab with Ctrl+T, x")
+        );
+    }
 
     /// A refusal the user cannot act on is a refusal that gets reported as a
     /// bug. Both shapes name the command, and name the machine to run it on.

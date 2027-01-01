@@ -235,6 +235,8 @@ pub(in crate::tui) struct PendingCreate {
     pub(in crate::tui) grid_rows: u16,
     pub(in crate::tui) grid_cols: u16,
     pub(in crate::tui) cwd: Option<PathBuf>,
+    /// The pane being split, or `None` when this opens a tab.
+    pub(in crate::tui) split: Option<PaneId>,
     /// What the pane should run instead of a login shell. Empty for a shell.
     pub(in crate::tui) command: Vec<String>,
     /// Whether the pty for this request will be spawned here.

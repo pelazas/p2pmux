@@ -1390,7 +1390,8 @@ impl Node {
         }
     }
 
-    fn leaf_depth(&self, wanted: PaneId) -> Option<usize> {
+    /// How many splits `wanted` sits inside.
+    pub(crate) fn leaf_depth(&self, wanted: PaneId) -> Option<usize> {
         match self {
             Self::Leaf { pane_id } => (*pane_id == wanted).then_some(0),
             Self::Split { first, second, .. } => first

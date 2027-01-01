@@ -238,7 +238,8 @@ command.
 A pane is a neighbour if it is past this pane's edge in that direction and its span overlaps this
 one's. Panes that only sit past a corner are used just when nothing is properly beside you, so an
 arrow never leaves sideways when there is somewhere it should have gone.
-- `Ctrl+P`, then `n`: split the focused pane using its current aspect-ratio axis. The new PTY
+- `Ctrl+P`, then `n`: split the focused pane using its current aspect-ratio axis, or the largest
+  pane that still can be split when the focused one is already four splits deep. The new PTY
   runs on the requester's machine and inherits the target pane's cwd when that pane is hosted
   locally by the requester and its cwd is available; otherwise it starts in the p2pmux process cwd.
 - `Ctrl+P`, then `r` / `l` / `d` / `u`: create the new pane right / left / down / up of the
