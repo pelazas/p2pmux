@@ -972,3 +972,30 @@ fn temporary_cache_home() -> PathBuf {
         std::process::id()
     ))
 }
+
+/// Issue #155: a typo in the code renamed this machine and then failed, in words about a
+/// panel the person pairing had never seen.
+#[test]
+fn a_pairing_that_fails_on_its_code_changes_nothing() {
+    let home = temporary_cache_home();
+    assert!(
+        run_with_home(&home, &["config", "set", "name", "laptop"])
+            .status
+            .success()
+    );
+    for (code, problem) in [
+        ("garbage", "that is not a pairing code"),
+        ("p2pmux-enrol-v1:AAAA", "incomplete or damaged"),
+    ] {
+        let output = run_with_home(&home, &["pair", code, "--name", "typo", "--no-accept-work"]);
+        assert!(!output.status.success());
+        let stderr = String::from_utf8(output.stderr).expect("UTF-8");
+        assert!(stderr.contains(problem), "{stderr}");
+        assert!(!stderr.contains("Ctrl+S"), "{stderr}");
+        let stdout = String::from_utf8(output.stdout).expect("UTF-8");
+        assert!(!stdout.contains("TRUST WARNING"), "{stdout}");
+        let name = run_with_home(&home, &["config", "get", "name"]);
+        assert_eq!(String::from_utf8_lossy(&name.stdout).trim(), "laptop");
+    }
+    fs::remove_dir_all(home).expect("remove home");
+}
