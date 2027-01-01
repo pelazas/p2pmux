@@ -1179,11 +1179,11 @@ fn run_socket_loop(
                     client.publish.reannounce_focus();
                     changed = true;
                 }
-                Ok(Some(ClientMessage::Zoom { .. })) => {
-                    // Older clients asked for the hosted PTY to grow to the
-                    // zoomed box. That size is the one every guest draws, so
-                    // the host's zoom clipped their lines. Zoom stays on the
-                    // client that asked for it.
+                Ok(Some(ClientMessage::Zoom { pane_id, .. })) => {
+                    node.runtime
+                        .node_zoom(pane_id)
+                        .map_err(|error| io::Error::other(error.to_string()))?;
+                    changed = true;
                 }
                 Ok(Some(ClientMessage::Detach {
                     generation: requested,
@@ -1278,6 +1278,9 @@ fn run_socket_loop(
             // does not. Presence has to say the second without touching the
             // first, or a detached session leaves a dot on a pane forever.
             node.runtime.set_client_attached(false);
+            node.runtime
+                .node_zoom(None)
+                .map_err(|error| io::Error::other(error.to_string()))?;
             node.release_all_local_control()
                 .map_err(|error| io::Error::other(error.to_string()))?;
         }

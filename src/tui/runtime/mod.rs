@@ -18,6 +18,7 @@ use std::{
 };
 
 use iroh::EndpointAddr;
+use ratatui::layout::Rect;
 
 use crate::{
     layout::{LayoutSnapshot, PaneId},
@@ -37,6 +38,17 @@ use crate::{
         },
     },
 };
+
+/// What this node knows about its client's zoom.
+#[derive(Default)]
+pub(in crate::tui) struct NodeZoom {
+    pub(in crate::tui) pane: Option<PaneId>,
+    /// Whether nobody else is looking at the zoomed pane's tab, so that its
+    /// terminal may have the whole screen.
+    pub(in crate::tui) alone: bool,
+    /// What `status` says about a zoom that is only a view, while it says so.
+    pub(in crate::tui) notice: Option<String>,
+}
 
 /// Blocking terminal runtime for the shared layout. Network tasks keep streams independent while
 /// this loop only drains ready channels and renders the current fixed grids.
@@ -58,6 +70,10 @@ pub struct SharedLayoutRuntime {
     pub(in crate::tui) subscription_rx:
         tokio::sync::mpsc::UnboundedReceiver<(PaneId, Result<GuestPane, String>)>,
     pub(in crate::tui) pending_create: Option<PendingCreate>,
+    /// The pane the attached client has zoomed.
+    pub(in crate::tui) zoom: NodeZoom,
+    /// The attached client's whole screen, as it last reported it.
+    pub(in crate::tui) viewport: Option<Rect>,
     /// The pane whose refused input `status` is about, and what it says.
     pub(in crate::tui) refused_input: Option<(PaneId, String)>,
     pub(in crate::tui) ctl_waiting: BTreeSet<u64>,
@@ -284,6 +300,8 @@ impl SharedLayoutRuntime {
             subscription_tx,
             subscription_rx,
             pending_create: None,
+            zoom: NodeZoom::default(),
+            viewport: None,
             refused_input: None,
             ctl_waiting: BTreeSet::new(),
             ctl_results: BTreeMap::new(),
@@ -833,6 +851,77 @@ mod tests {
         assert_eq!(runtime.status(), "", "a free pane takes it");
     }
 
+    /// Issue #225: a zoomed pane drew a bigger box around the same terminal.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_zoomed_terminal_takes_the_screen_while_nobody_else_is_looking() {
+        let mut runtime = hosting_runtime().await;
+        let size = |runtime: &SharedLayoutRuntime| runtime.local[&1].screen.screen().size();
+        let guest = vec![7; 32];
+
+        // A guest hosts the other half of the tab and has not said where they
+        // are looking.
+        let mut shared = runtime.tui.snapshot().clone();
+        shared.revision += 1;
+        shared.members.push(crate::layout::Member {
+            peer_id: guest.clone(),
+            display_name: String::from("guest"),
+            ..shared.members[0].clone()
+        });
+        let theirs = crate::layout::Pane {
+            pane_id: 2,
+            host_peer_id: guest.clone(),
+            ..shared.panes[&1].clone()
+        };
+        shared.panes.insert(2, theirs);
+        shared.tabs[0].root = crate::layout::Node::Split {
+            axis: crate::layout::Axis::LeftRight,
+            first_share_bps: 5_000,
+            first: Box::new(crate::layout::Node::Leaf { pane_id: 1 }),
+            second: Box::new(crate::layout::Node::Leaf { pane_id: 2 }),
+        };
+        let tab_id = shared.tabs[0].tab_id;
+        runtime.tui.apply_snapshot(shared).expect("a shared split");
+        runtime.node_resize(120, 40).expect("viewport");
+        let split_size = size(&runtime);
+        assert_eq!(split_size, (36, 58));
+
+        runtime.node_zoom(Some(1)).expect("zoom");
+        assert_eq!(size(&runtime), split_size, "their view must not clip");
+        assert!(runtime.status().starts_with("zoom is a view only while"));
+
+        let mut looking = crate::protocol::Presence {
+            peer_id: guest,
+            generation: 1,
+            tab_id: tab_id + 1,
+            pane_id: 99,
+            attached: true,
+        };
+        runtime.presence = vec![looking.clone()];
+        assert!(runtime.recheck_zoom().expect("they look elsewhere"));
+        assert_eq!(size(&runtime), (36, 118));
+        assert!(!runtime.status().contains("zoom"));
+        assert!(!runtime.recheck_zoom().expect("recheck"), "decided once");
+
+        looking.tab_id = tab_id;
+        runtime.presence = vec![looking.clone()];
+        assert!(runtime.recheck_zoom().expect("they look back"));
+        assert_eq!(size(&runtime), split_size);
+
+        looking.attached = false;
+        runtime.presence = vec![looking];
+        assert!(runtime.recheck_zoom().expect("they detach"));
+        assert_eq!(size(&runtime), (36, 118));
+        runtime.node_zoom(None).expect("unzoom");
+        assert_eq!(size(&runtime), split_size);
+
+        runtime.node_zoom(Some(2)).expect("zoom their pane");
+        assert!(
+            runtime.status().ends_with("sets the size of this pane"),
+            "{}",
+            runtime.status()
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn pushed_agent_status_is_confined_to_panes_this_node_hosts() {
         use crate::agent_detect::{AgentKind, AgentState};
@@ -986,35 +1075,27 @@ mod tests {
         .expect("runtime");
         runtime.set_session_id(b"session".to_vec());
 
-        thread::sleep(Duration::from_secs(2));
         let source_pid = runtime
             .local
             .get(&1)
             .and_then(|pane| pane.host.process_id())
             .expect("source PTY child PID");
-        runtime
-            .local
-            .get_mut(&1)
-            .expect("source local pane")
-            .host
-            .write_input(format!("cd -- {}\n", directory.display()).as_bytes())
-            .expect("change source PTY directory");
-        // A real shell has to boot and process the `cd` before its cwd moves. Half a
-        // second is enough on an idle Mac and not enough on a loaded CI runner, which
-        // made this fail for reasons that had nothing to do with pane lifecycle.
-        let source_cwd = (0..200).find_map(|_| {
-            let cwd = cwd_for_pid(source_pid);
-            if cwd
-                .as_ref()
-                .and_then(|cwd| fs::canonicalize(cwd).ok())
-                .as_ref()
-                == Some(&expected_cwd)
-            {
-                cwd
-            } else {
+        // A shell throws away what was typed before its line editor was up, and
+        // how long that takes is between the machine and somebody's rc file, so
+        // keep typing until the `cd` lands.
+        let source_cwd = (0..60).find_map(|_| {
+            runtime
+                .local
+                .get_mut(&1)
+                .expect("source local pane")
+                .host
+                .write_input(format!("cd -- {}\n", directory.display()).as_bytes())
+                .expect("change source PTY directory");
+            (0..20).find_map(|_| {
                 thread::sleep(Duration::from_millis(25));
-                None
-            }
+                cwd_for_pid(source_pid)
+                    .filter(|cwd| fs::canonicalize(cwd).ok().as_ref() == Some(&expected_cwd))
+            })
         });
         assert!(source_cwd.is_some(), "source PTY changed directory");
 

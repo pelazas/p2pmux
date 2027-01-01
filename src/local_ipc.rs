@@ -50,11 +50,10 @@ pub enum ClientMessage {
         cols: u16,
         rows: u16,
     },
-    /// An older client announcing that it zoomed a pane.
+    /// The client zoomed a pane, or gave the zoom back.
     ///
-    /// Kept so a client from that era still parses. The node ignores it: zoom
-    /// is a local view, and resizing the hosted PTY to the zoomed box changed
-    /// the grid every guest was drawing.
+    /// Zoom is a local view, but the node sizes the terminals it hosts, and a
+    /// zoomed pane nobody else is looking at can have the whole screen.
     Zoom {
         pane_id: Option<u64>,
         cols: u16,

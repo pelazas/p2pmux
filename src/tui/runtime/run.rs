@@ -634,6 +634,7 @@ impl SharedLayoutRuntime {
             changed = true;
         }
         changed |= self.tick_failover()?;
+        changed |= self.recheck_zoom()?;
         changed |= self.refresh_local_views();
         changed |= self.refresh_agent_rows();
         Ok(changed)
