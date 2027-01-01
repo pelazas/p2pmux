@@ -39,7 +39,13 @@ use crate::{
 
 use crate::tui::SharedLayoutRuntime;
 
+/// How long the loop itself waits for a new connection's first message.
 const FIRST_MESSAGE_TIMEOUT: Duration = Duration::from_millis(5);
+/// How long a connection that missed that may still take, looked at once per turn.
+const FIRST_MESSAGE_PATIENCE: Duration = Duration::from_secs(2);
+/// How many such connections are kept. A first message is one short line.
+const MAX_QUIET_ARRIVALS: usize = 64;
+const MAX_FIRST_MESSAGE_BYTES: usize = 1024 * 1024;
 const MAX_CTL_CLIENTS: usize = 8;
 const ATTACHED_IDLE_BACKOFF: Duration = Duration::from_millis(1);
 /// How long an attached session may sit with nothing happening before the loop
@@ -555,6 +561,59 @@ pub async fn run_background(bootstrap: NodeBootstrap) -> Result<(), Box<dyn Erro
     result.map_err(Into::into)
 }
 
+/// A connection that has not said yet what it is.
+struct Arrival {
+    /// `None` for one that could not be configured, which is never read.
+    reader: Option<BufReader<UnixStream>>,
+    line: Vec<u8>,
+    since: Instant,
+    /// Whether a turn has already gone by without its first line.
+    waited: bool,
+}
+
+enum FirstLine {
+    Ready(BufReader<UnixStream>, String),
+    Later(Arrival),
+    Never,
+}
+
+impl Arrival {
+    /// Read the first line, or hand the connection back to be asked again.
+    ///
+    /// Five milliseconds is all the loop can spare for one connection, and on a loaded
+    /// machine a client can easily be stopped for longer than that between connecting and
+    /// writing. It used to be hung up on, and `p2pmux attach` failed with a broken pipe.
+    /// Later turns look at it without waiting, so a silent connection costs nobody anything.
+    fn first_line(mut self) -> FirstLine {
+        let Some(mut reader) = self.reader.take() else {
+            return FirstLine::Never;
+        };
+        match reader.read_until(b'\n', &mut self.line) {
+            Ok(_) if self.line.is_empty() => FirstLine::Never,
+            Ok(_) => match String::from_utf8(self.line) {
+                // Back to the timeouts it was accepted with.
+                Ok(line) if !self.waited || reader.get_ref().set_nonblocking(false).is_ok() => {
+                    FirstLine::Ready(reader, line)
+                }
+                _ => FirstLine::Never,
+            },
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) && self.since.elapsed() < FIRST_MESSAGE_PATIENCE
+                    && self.line.len() < MAX_FIRST_MESSAGE_BYTES
+                    && reader.get_ref().set_nonblocking(true).is_ok() =>
+            {
+                self.reader = Some(reader);
+                self.waited = true;
+                FirstLine::Later(self)
+            }
+            Err(_) => FirstLine::Never,
+        }
+    }
+}
+
 /// Apply this node's timeouts to a freshly accepted connection.
 ///
 /// `None` means the connection is not worth keeping, never that the node is in trouble.
@@ -689,6 +748,7 @@ fn run_socket_loop(
     let mut warned_about_size = false;
     let mut last_work = Instant::now();
     let mut ctl_clients: Vec<CtlClient> = Vec::new();
+    let mut quiet_arrivals: Vec<Arrival> = Vec::new();
     // Before any pane can print. The reader thread's pulse is a no-op until this.
     crate::io_wait::enable();
     let wake = crate::io_wait::reader()?;
@@ -712,15 +772,24 @@ fn run_socket_loop(
             );
             shutdown = true;
         }
+        let mut due = std::mem::take(&mut quiet_arrivals);
         loop {
-            match listener.accept() {
-                Ok((stream, _)) => {
-                    let Some(stream) = configure_accepted(stream) else {
-                        continue;
-                    };
-                    let mut reader = BufReader::new(stream);
-                    match read_line(&mut reader) {
-                        Ok(Some(line)) => match serde_json::from_str::<CtlFromClient>(&line) {
+            let arrival = match due.pop() {
+                Some(arrival) => Ok(arrival),
+                None => listener.accept().map(|(stream, _)| Arrival {
+                    reader: configure_accepted(stream).map(BufReader::new),
+                    line: Vec::new(),
+                    since: Instant::now(),
+                    waited: false,
+                }),
+            };
+            match arrival {
+                Ok(arrival) => {
+                    match arrival.first_line() {
+                        FirstLine::Ready(mut reader, line) => match serde_json::from_str::<
+                            CtlFromClient,
+                        >(&line)
+                        {
                             Ok(CtlFromClient::CtlHello { pin }) => {
                                 accept_ctl_hello(reader, pin, &mut ctl_clients);
                                 did_work = true;
@@ -836,16 +905,12 @@ fn run_socket_loop(
                                 Ok(_) | Err(_) => {}
                             },
                         },
-                        Ok(None) => {}
-                        Err(error)
-                            if matches!(
-                                error.kind(),
-                                io::ErrorKind::WouldBlock
-                                    | io::ErrorKind::TimedOut
-                                    | io::ErrorKind::ConnectionReset
-                                    | io::ErrorKind::BrokenPipe
-                            ) => {}
-                        Err(_) => {}
+                        FirstLine::Later(arrival) => {
+                            if quiet_arrivals.len() < MAX_QUIET_ARRIVALS {
+                                quiet_arrivals.push(arrival);
+                            }
+                        }
+                        FirstLine::Never => {}
                     }
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
@@ -2767,7 +2832,7 @@ mod tests {
     fn nothing_about_one_connection_leaves_the_accept_loop() {
         let source = include_str!("node.rs");
         let loop_body = source
-            .split_once("match listener.accept() {")
+            .split_once("let arrival = match due.pop() {")
             .expect("the accept loop")
             .1
             .split_once("let drain_started = Instant::now();")

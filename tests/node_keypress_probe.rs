@@ -7,7 +7,8 @@ use p2pmux::pty_host::PtyHost;
 use portable_pty::{CommandBuilder, PtySize};
 
 fn read_until(host: &mut PtyHost, expected: &str) -> String {
-    let deadline = Instant::now() + Duration::from_secs(2);
+    // Starting Node.js on a busy CI machine alone can take longer than two seconds.
+    let deadline = Instant::now() + Duration::from_secs(20);
     let mut output = String::new();
     while Instant::now() < deadline {
         while let Some(bytes) = host
