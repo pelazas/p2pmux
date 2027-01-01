@@ -1276,6 +1276,29 @@ mod tests {
 
     use super::{GuestScreen, HostScreen, MAX_SYNC_BYTES, MAX_SYNC_HOLD, SyncGate};
 
+    /// Issue #161: a window dragged down to a few cells ended the session,
+    /// because wrapping a line on a one-row grid looked for the row above it.
+    #[test]
+    fn a_grid_of_a_few_cells_survives_whatever_is_printed_on_it() {
+        let output = "hello wide \u{4f60}\u{597d} e\u{301}\r\n\
+            \x1b[2J\x1b[H\x1b[5;9Hxyz\x1b[1;1r\x1b[2L\x1b[M\x1b[3@\x1b[2P\x1b[9X\
+            \x1bM\x1b7long enough to wrap twice\x1b8\x1b[?1049halt \u{4f60}\u{597d}\x1b[?1049l\x1b[K";
+        for rows in 1..=3 {
+            for cols in 1..=4 {
+                let mut host = HostScreen::new(6, 30).unwrap();
+                host.process_pty(output.as_bytes()).unwrap();
+                host.resize(rows, cols).unwrap();
+                let frame = host.process_pty(output.as_bytes()).unwrap();
+                let mut guest = GuestScreen::new();
+                guest
+                    .apply_snapshot(frame.sequence, &frame.snapshot)
+                    .unwrap();
+                host.resize(6, 30).unwrap();
+                host.process_pty(output.as_bytes()).unwrap();
+            }
+        }
+    }
+
     #[test]
     fn cursor_shape_reaches_a_guest_and_resets() {
         let mut host = HostScreen::new(2, 8).unwrap();
