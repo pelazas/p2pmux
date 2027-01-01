@@ -59,6 +59,8 @@ pub struct MultiPaneTui {
     pub(in crate::tui) repaint_requested: bool,
     pub(in crate::tui) chord_mode: ChordMode,
     pub(in crate::tui) chord_last_activity: Option<Instant>,
+    /// When a chord last opened a pane or a tab, until the next key.
+    pub(in crate::tui) chord_opened_at: Option<Instant>,
     pub(in crate::tui) pane_views: BTreeMap<PaneId, PaneViewState>,
     pub(in crate::tui) pending_created_tab: Option<TabId>,
     pub(in crate::tui) pending_created_pane: Option<PaneId>,
@@ -230,6 +232,7 @@ impl MultiPaneTui {
             repaint_requested: false,
             chord_mode: ChordMode::None,
             chord_last_activity: None,
+            chord_opened_at: None,
             pane_views,
             pending_created_tab: None,
             pending_created_pane: None,

@@ -219,12 +219,13 @@ no forced takeover. A pane's host owns its PTY, not its control lease: newly cre
 panes start free. Ctrl+Q answered with `d` detaches only the local p2pmux view and releases its
 local control leases; F9 and F10 continue through to the focused PTY.
 
-Shared-layout commands are sticky local mux modes and never reach a PTY. `Ctrl+P` or `Ctrl+T`
-enters its mode; use the listed command repeatedly, press `Esc` to cancel, or type any normal key
-to leave the mode and send that key to the focused PTY. A key held with Ctrl or Option passes
-through to the PTY without ending the mode. `Ctrl+F` is `forward-char` and `Ctrl+C` is an
-interrupt, neither aimed at the mux. The mode still clears itself two seconds after the last
-command.
+Shared-layout commands belong to local mux modes and never reach a PTY. `Ctrl+P` or `Ctrl+T` enters
+its mode. The arrows can be pressed repeatedly; any other command runs once and ends the mode, so
+what you type next goes to the pane. Press `Esc` to cancel, which is also safe straight after
+opening a pane or tab, or type any normal key to leave the mode and send that key to the focused
+PTY. A key held with Ctrl or Option passes through to the PTY without ending the mode. `Ctrl+F` is
+`forward-char` and `Ctrl+C` is an interrupt, neither aimed at the mux. The mode still clears itself
+two seconds after the last command.
 
 ## Keys
 
