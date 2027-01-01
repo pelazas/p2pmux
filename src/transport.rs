@@ -11,18 +11,22 @@ use std::{
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, SecretKey, TransportAddr,
     endpoint::{
-        ClosedStream, ConnectingError, Connection, ConnectionError, Incoming, ReadError,
-        ReadToEndError, RecvStream, SendStream, WriteError, presets,
+        ClosedStream, ConnectError, ConnectWithOptsError, ConnectingError, Connection,
+        ConnectionError, Incoming, ReadError, ReadToEndError, RecvStream, SendStream, WriteError,
+        presets,
     },
 };
 use serde::{Deserialize, Serialize};
-use tokio::time::timeout;
+use tokio::{task::JoinSet, time::timeout};
 
 use crate::protocol::{Envelope, MAX_FRAME_BYTES, ProtocolError, decode_frame, encode_frame};
 
 pub const ALPN: &[u8] = b"p2pmux/2";
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How often an unanswered dial is joined by another.
+const REDIAL_INTERVAL: Duration = Duration::from_secs(3);
 
 /// How often an observed connection is re-sampled for its selected path and RTT.
 ///
@@ -196,6 +200,20 @@ impl PathRegistry {
             })
             .collect()
     }
+}
+
+/// Whether nobody answered, as opposed to somebody answering with a refusal.
+fn worth_redialing(error: &ConnectError) -> bool {
+    matches!(
+        error,
+        ConnectError::Connect {
+            source: ConnectWithOptsError::NoAddress { .. },
+            ..
+        } | ConnectError::Connection {
+            source: ConnectionError::TimedOut,
+            ..
+        }
+    )
 }
 
 /// The selected path's kind and RTT, or `None` before any path has been selected.
@@ -407,15 +425,45 @@ impl Transport {
         self.connect_with_timeout(remote, CONNECT_TIMEOUT).await
     }
 
+    /// Dial until `remote` answers or the time is up.
+    ///
+    /// A dial looks the peer's address up once, when it starts. A session that began a moment
+    /// ago has not published its address yet, so a single dial could wait out its thirty
+    /// seconds on an answer that had been there since the second one (issue #166). Each new
+    /// dial asks again, and the ones before it carry on, because one of them may be slow
+    /// rather than lost.
     pub async fn connect_with_timeout(
         &self,
         remote: EndpointAddr,
         connect_timeout: Duration,
     ) -> Result<Connection, TransportError> {
-        let connection = timeout(connect_timeout, self.endpoint.connect(remote, ALPN))
-            .await
-            .map_err(|_| TransportError::TimedOut("connect"))?
-            .map_err(TransportError::Connect)?;
+        let mut dials = JoinSet::new();
+        let mut redial = tokio::time::interval(REDIAL_INTERVAL);
+        let mut unanswered = None;
+        let answered = timeout(connect_timeout, async {
+            loop {
+                tokio::select! {
+                    _ = redial.tick() => {
+                        let endpoint = self.endpoint.clone();
+                        let remote = remote.clone();
+                        dials.spawn(async move { endpoint.connect(remote, ALPN).await });
+                    }
+                    Some(Ok(dialed)) = dials.join_next() => match dialed {
+                        Err(error) if worth_redialing(&error) => unanswered = Some(error),
+                        dialed => return dialed,
+                    },
+                }
+            }
+        })
+        .await;
+        let connection = match answered {
+            Ok(dialed) => dialed.map_err(TransportError::Connect)?,
+            Err(_) => {
+                return Err(
+                    unanswered.map_or(TransportError::TimedOut("connect"), TransportError::Connect)
+                );
+            }
+        };
         self.observe(&connection);
         Ok(connection)
     }

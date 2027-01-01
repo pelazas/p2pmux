@@ -187,3 +187,73 @@ fn a_sub_millisecond_path_reports_under_one_ms_rather_than_zero() {
     }];
     assert_eq!(link_summary(&paths).as_deref(), Some("direct <1ms"));
 }
+
+/// Issue #166: an invite pasted in the first seconds of a session arrives before the host has
+/// published where it is, and the join never asked again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_host_that_publishes_its_address_late_is_still_reached() {
+    let host = Transport::from_endpoint(loopback_endpoint().await);
+    let directory = iroh::address_lookup::memory::MemoryLookup::new();
+    let client = Endpoint::builder(presets::Minimal)
+        .relay_mode(RelayMode::Disabled)
+        .clear_ip_transports()
+        .bind_addr((Ipv4Addr::LOCALHOST, 0))
+        .expect("localhost address should be valid")
+        .address_lookup(directory.clone())
+        .bind()
+        .await
+        .expect("client endpoint should bind");
+    let client = Transport::from_endpoint(client);
+    let accepted = {
+        let host = host.clone();
+        tokio::spawn(async move { host.accept_connection().await })
+    };
+    let published = host.endpoint_addr();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        directory.add_endpoint_info(published);
+    });
+
+    client
+        .connect_with_timeout(host.endpoint_id().into(), TEST_TIMEOUT)
+        .await
+        .expect("the address was there from the first second on");
+    accepted
+        .await
+        .expect("accept task")
+        .expect("the host saw it arrive");
+    client.close().await;
+    host.close().await;
+}
+
+/// Asking again is for silence. A peer that answered and refused is not asked twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refusal_is_reported_at_once() {
+    let host = Endpoint::builder(presets::Minimal)
+        .relay_mode(RelayMode::Disabled)
+        .clear_ip_transports()
+        .bind_addr((Ipv4Addr::LOCALHOST, 0))
+        .expect("localhost address should be valid")
+        .alpns(vec![b"something-else".to_vec()])
+        .bind()
+        .await
+        .expect("host endpoint should bind");
+    let accepting = {
+        let host = host.clone();
+        tokio::spawn(async move {
+            if let Some(incoming) = host.accept().await {
+                let _ = incoming.await;
+            }
+        })
+    };
+    let client = Transport::from_endpoint(loopback_endpoint().await);
+    let started = std::time::Instant::now();
+    client
+        .connect_with_timeout(host.addr(), Duration::from_secs(20))
+        .await
+        .expect_err("they share no protocol");
+    assert!(started.elapsed() < Duration::from_secs(2), "{started:?}");
+    accepting.abort();
+    client.close().await;
+    host.close().await;
+}
