@@ -142,7 +142,9 @@ impl SharedLayoutRuntime {
         };
         let attached = host.connected_peers() > 0;
         self.had_peers |= attached;
-        let alone = self.had_peers && !attached && self.tui.snapshot().members.len() > 1;
+        // A member whose link died is accounted for: its place is kept, and it is the one that
+        // dials. Issue #152: waiting for it must not freeze the machine that is still here.
+        let alone = self.had_peers && !attached && host.has_unaccounted_members();
         match (alone, self.coordinator_lost_at) {
             (true, None) => self.note_coordinator_lost(),
             (false, Some(_)) => {

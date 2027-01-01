@@ -220,6 +220,7 @@ impl SharedLayoutRuntime {
         }
         members
             .iter()
+            .filter(|member| !self.control.is_away(&member.peer_id))
             .map(|member| {
                 let name = sanitize_single_line(&member_label(&member.peer_id, members));
                 crate::session_store::SessionPeer {
