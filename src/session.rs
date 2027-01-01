@@ -27,8 +27,9 @@ use tokio::{
 
 use crate::{
     layout::{
-        Axis, LayoutError, LayoutSnapshot, MAX_MEMBERS, Member, MemberKind as LayoutMemberKind,
-        NewPanePosition as LayoutNewPanePosition, Node, Pane, SessionState, Tab,
+        Axis, LayoutError, LayoutSnapshot, MAX_MEMBERS, Member, MemberIdentity,
+        MemberKind as LayoutMemberKind, NewPanePosition as LayoutNewPanePosition, Node, Pane,
+        SessionState, Tab,
     },
     lease::LeaseState,
     ledger::{IntentSigner, LedgerVerifier, LedgerWriter, verify_intent},
@@ -68,6 +69,9 @@ pub struct LayoutCoordinator {
     reservation_timeout: Duration,
     locked: bool,
     roster: MemberRoster,
+    /// The proved machine behind each peer on the roster, for those that have one. A peer id
+    /// lasts as long as its process, so this is what recognizes a member that restarted.
+    machines: BTreeMap<Vec<u8>, Vec<u8>>,
 }
 
 /// What applying one request did to the layout, before the ledger seals it.
@@ -303,6 +307,7 @@ impl LayoutCoordinator {
             reservation_timeout,
             locked: false,
             roster: MemberRoster::default(),
+            machines: BTreeMap::new(),
         })
     }
 
@@ -337,8 +342,12 @@ impl LayoutCoordinator {
             return Err(CoordinatorError::NotAMember);
         }
         let mut roster = MemberRoster::default();
+        let mut machines = BTreeMap::new();
         for member in state.members() {
             roster.admit(member.peer_id.clone());
+            if !member.machine_id.is_empty() {
+                machines.insert(member.peer_id.clone(), member.machine_id.clone());
+            }
         }
         Ok(Self {
             state,
@@ -352,6 +361,7 @@ impl LayoutCoordinator {
             reservation_timeout,
             locked: false,
             roster,
+            machines,
         })
     }
 
@@ -405,6 +415,31 @@ impl LayoutCoordinator {
     /// Record a peer as admitted, so a later lock cannot shut it out of its own session.
     pub fn remember_admitted(&mut self, peer_id: Vec<u8>) {
         self.roster.admit(peer_id);
+    }
+
+    /// Record the machine an admitted peer runs on. `identity` is checked here, so a machine
+    /// id the peer cannot prove is not remembered.
+    pub fn remember_machine(&mut self, peer_id: &[u8], identity: MemberIdentity) {
+        let machine_id = identity.verified_for(peer_id).machine_id;
+        if !machine_id.is_empty() {
+            self.machines.insert(peer_id.to_vec(), machine_id);
+        }
+    }
+
+    /// Whether `peer_id` proves it runs on a machine this session already admitted.
+    ///
+    /// Issue #175: a member whose p2pmux restarted comes back under a new peer id, and a
+    /// locked session refused it as a stranger. A machine any of whose peers was revoked is
+    /// not let back this way, or restarting would undo the revocation.
+    pub fn is_admitted_machine(&self, peer_id: &[u8], identity: MemberIdentity) -> bool {
+        let machine_id = identity.verified_for(peer_id).machine_id;
+        let mut peers = self
+            .machines
+            .iter()
+            .filter(|(_, known)| !machine_id.is_empty() && **known == machine_id)
+            .map(|(peer, _)| peer)
+            .peekable();
+        peers.peek().is_some() && peers.all(|peer| self.roster.is_admitted(peer))
     }
 
     /// Whether this peer has been turned away by name.
@@ -2500,12 +2535,7 @@ impl HostSession {
             coordinator_peer_id: coordinator.as_bytes().to_vec(),
             endpoint_addr,
             display_name: join.display_name.clone(),
-            identity: crate::layout::MemberIdentity {
-                display_name: join.display_name,
-                kind: model_member_kind(join.member_kind),
-                machine_id: join.machine_id,
-                machine_proof: join.machine_proof,
-            },
+            identity: claimed_identity(&join),
             session_name: self.session_name.clone(),
             coordinator_epoch: self.coordinator_epoch,
             // Asked of this machine's own pairing record, which is the only
@@ -3710,7 +3740,12 @@ impl SharedLayoutHost {
                 let peer_id = remote_id.as_bytes();
                 if coordinator_guard.is_revoked(peer_id) {
                     Some((LayoutRejectReason::Revoked, SessionError::MembershipRevoked))
-                } else if coordinator_guard.is_locked() && !coordinator_guard.is_admitted(peer_id) {
+                } else if coordinator_guard.is_locked()
+                    && !coordinator_guard.is_admitted(peer_id)
+                    && !join_identity(&envelope).is_some_and(|identity| {
+                        coordinator_guard.is_admitted_machine(peer_id, identity)
+                    })
+                {
                     Some((LayoutRejectReason::Locked, SessionError::SessionLocked))
                 } else {
                     None
@@ -3772,6 +3807,8 @@ impl SharedLayoutHost {
                     .lock()
                     .map_err(|_| SessionError::PeerTask)?;
                 coordinator_guard.remember_admitted(receipt.admitted_peer_id.clone());
+                coordinator_guard
+                    .remember_machine(&receipt.admitted_peer_id, receipt.identity.clone());
             }
             // A machine that presented this fleet's enrolment secret joins the
             // fleet record now, rather than waiting for somebody to be at this
@@ -4269,6 +4306,23 @@ fn disconnect_or_remove(
                 ),
             );
         }
+    }
+}
+
+/// Who a join says it comes from. A claim until [`MemberIdentity::verified_for`] checks it.
+fn claimed_identity(join: &crate::protocol::Join) -> MemberIdentity {
+    MemberIdentity {
+        display_name: join.display_name.clone(),
+        kind: model_member_kind(join.member_kind),
+        machine_id: join.machine_id.clone(),
+        machine_proof: join.machine_proof.clone(),
+    }
+}
+
+fn join_identity(envelope: &Envelope) -> Option<MemberIdentity> {
+    match &envelope.body {
+        Some(envelope::Body::Join(join)) => Some(claimed_identity(join)),
+        _ => None,
     }
 }
 
