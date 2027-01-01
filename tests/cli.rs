@@ -764,6 +764,26 @@ fn create_rejects_a_bad_session_name_before_the_trust_warning() {
     }
 }
 
+/// Issue #150: two live sessions could share a name, and then `attach`, `kill`
+/// and `rename` all took whichever was listed first.
+#[test]
+fn create_refuses_a_name_a_live_session_already_has() {
+    let session = FakeSession::hosted("work");
+    let output = run_with_home(
+        session.home(),
+        &["create", "--name", "box", "--session-name", "work"],
+    );
+    assert!(!output.status.success());
+    let stdout = String::from_utf8(output.stdout).expect("utf-8");
+    let stderr = String::from_utf8(output.stderr).expect("utf-8");
+    assert!(!stdout.contains("TRUST WARNING"), "{stdout}");
+    assert!(
+        stderr.contains("a session named work is already running here"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("p2pmux attach work"), "{stderr}");
+}
+
 #[test]
 fn completions_hide_internal_commands() {
     let home = temporary_cache_home();

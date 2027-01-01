@@ -1071,6 +1071,18 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
             {
                 return Err(error.into());
             }
+            if let Some(session_name) = session_name.as_deref()
+                && crate::session_store::SessionStore::for_current_user()?
+                    .list_live()?
+                    .iter()
+                    .any(|live| live.name == session_name)
+            {
+                return Err(io::Error::other(format!(
+                    "a session named {session_name} is already running here; \
+                     `p2pmux attach {session_name}` goes to it"
+                ))
+                .into());
+            }
             require_terminal("create")?;
             {
                 let mut stdout = io::stdout().lock();
