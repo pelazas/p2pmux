@@ -10,7 +10,7 @@ use std::{
     io::{self, BufRead, BufReader, Read, Write},
     os::unix::net::UnixStream,
     path::Path,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use serde::{Deserialize, Serialize};
@@ -22,6 +22,11 @@ use crate::protocol::AgentRosterState;
 pub const CTL_PROTOCOL_PIN: u32 = 1;
 
 const HELLO_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long a pane may take nothing of what was sent before the send is given up on.
+pub const SEND_STALL: Duration = Duration::from_secs(10);
+/// Long enough for a slow reader that keeps reading; the node reports a stalled one itself.
+const SEND_TIMEOUT: Duration = Duration::from_secs(60);
+pub const NOTHING_TO_SEND: &str = "nothing to send";
 const SPAWN_TIMEOUT: Duration = Duration::from_secs(45);
 const MAX_FRAME: usize = 1024 * 1024;
 
@@ -46,6 +51,10 @@ pub enum CtlFromClient {
     Send {
         pane_id: u64,
         keys: String,
+        /// The payload when it is not text, which JSON cannot carry as a string. `keys` is
+        /// empty then, and a node from before this field refuses the send.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        raw: Vec<u8>,
     },
     Focus {
         agent: String,
@@ -93,7 +102,19 @@ pub enum CtlToClient {
     },
     Error {
         message: String,
+        /// For a `Send` that got part of the way: how many bytes the pane's terminal took.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delivered: Option<u64>,
     },
+}
+
+impl CtlToClient {
+    pub fn error(message: impl Into<String>) -> Self {
+        Self::Error {
+            message: message.into(),
+            delivered: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -132,7 +153,7 @@ pub enum CtlAction {
     },
     Send {
         pane_id: u64,
-        keys: String,
+        keys: Vec<u8>,
     },
     Focus {
         agent: String,
@@ -145,6 +166,17 @@ pub enum CtlSpawn {
     Reused(u64),
     Busy,
     Started(u64),
+}
+
+/// A send the pane's terminal has not finished taking.
+pub(crate) struct CtlSending {
+    pub(crate) pane_id: u64,
+    /// Where this send's bytes start and end among everything ever queued for the pane.
+    pub(crate) start: u64,
+    pub(crate) end: u64,
+    pub(crate) written: u64,
+    /// When `written` last moved.
+    pub(crate) moved: Instant,
 }
 
 #[derive(Debug)]
@@ -235,21 +267,20 @@ pub fn interpret_send_keys(args: &[String], literal: bool) -> String {
     out
 }
 
-/// Split a payload on char boundaries so each piece fits in one ctl frame.
-pub fn chunk_send(text: &str) -> Vec<&str> {
+/// Split a payload so each piece fits in one ctl frame, without cutting a character in two.
+pub fn chunk_send(payload: &[u8]) -> Vec<&[u8]> {
     let mut chunks = Vec::new();
-    let mut rest = text;
+    let mut rest = payload;
     while !rest.is_empty() {
         let mut end = SEND_CHUNK_BYTES.min(rest.len());
-        while end > 0 && !rest.is_char_boundary(end) {
-            end -= 1;
-        }
-        if end == 0 {
-            end = rest
-                .chars()
-                .next()
-                .map(char::len_utf8)
-                .unwrap_or(rest.len());
+        if end < rest.len() {
+            // A UTF-8 character is at most four bytes, so three steps back find its start. Bytes
+            // that are not text have no such start, and go wherever they fall.
+            let continues = |byte: u8| byte & 0b1100_0000 == 0b1000_0000;
+            end = (end - 3..=end)
+                .rev()
+                .find(|&end| !continues(rest[end]))
+                .unwrap_or(end);
         }
         let (head, tail) = rest.split_at(end);
         chunks.push(head);
@@ -417,23 +448,26 @@ pub fn run(socket: &Path, action: CtlAction) -> Result<(), Box<dyn Error>> {
 /// JSON value broke once the payload passed 32 KB. The bytes still go out in
 /// those frames. A frame that fails after an earlier one succeeded names how
 /// many bytes already reached the pane.
-pub fn send_all(socket: &Path, pane_id: u64, keys: &str) -> Result<(), Box<dyn Error>> {
+pub fn send_all(socket: &Path, pane_id: u64, keys: &[u8]) -> Result<(), Box<dyn Error>> {
     if keys.is_empty() {
-        return Err(CtlError(String::from("nothing to send")).into());
+        return Err(CtlError(String::from(NOTHING_TO_SEND)).into());
     }
-    let mut delivered = 0usize;
+    let mut delivered = 0u64;
     for chunk in chunk_send(keys) {
         if let Err(error) = transact(
             socket,
             CtlAction::Send {
                 pane_id,
-                keys: chunk.to_string(),
+                keys: chunk.to_vec(),
             },
             false,
         ) {
+            if let Some(partial) = error.downcast_ref::<PartialSend>() {
+                delivered += partial.delivered;
+            }
             return Err(CtlError(partial_send_message(&error.to_string(), delivered)).into());
         }
-        delivered += chunk.len();
+        delivered += chunk.len() as u64;
     }
     println!(
         "{}",
@@ -442,8 +476,23 @@ pub fn send_all(socket: &Path, pane_id: u64, keys: &str) -> Result<(), Box<dyn E
     Ok(())
 }
 
+/// A send that failed in the middle of one frame.
+#[derive(Debug)]
+struct PartialSend {
+    message: String,
+    delivered: u64,
+}
+
+impl std::fmt::Display for PartialSend {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl Error for PartialSend {}
+
 /// A send that fails on a later frame has to say what already landed.
-fn partial_send_message(error: &str, delivered: usize) -> String {
+fn partial_send_message(error: &str, delivered: u64) -> String {
     if delivered == 0 {
         error.to_string()
     } else {
@@ -472,7 +521,7 @@ fn transact(socket: &Path, action: CtlAction, announce: bool) -> Result<(), Box<
         Ok(Some(CtlToClient::CtlHelloRejected { theirs, .. })) => {
             return Err(CtlError(unsupported_ctl_pin_message(theirs)).into());
         }
-        Ok(Some(CtlToClient::Error { message })) => return Err(CtlError(message).into()),
+        Ok(Some(CtlToClient::Error { message, .. })) => return Err(CtlError(message).into()),
         Ok(Some(_)) => {
             return Err(CtlError(String::from(
                 "the session node answered ctl without a hello ack",
@@ -499,9 +548,17 @@ fn transact(socket: &Path, action: CtlAction, announce: bool) -> Result<(), Box<
             command: command.clone(),
             new: *new,
         },
-        CtlAction::Send { pane_id, keys } => CtlFromClient::Send {
-            pane_id: *pane_id,
-            keys: keys.clone(),
+        CtlAction::Send { pane_id, keys } => match std::str::from_utf8(keys) {
+            Ok(text) => CtlFromClient::Send {
+                pane_id: *pane_id,
+                keys: text.to_string(),
+                raw: Vec::new(),
+            },
+            Err(_) => CtlFromClient::Send {
+                pane_id: *pane_id,
+                keys: String::new(),
+                raw: keys.clone(),
+            },
         },
         CtlAction::Focus { agent } => CtlFromClient::Focus {
             agent: agent.clone(),
@@ -517,7 +574,9 @@ fn transact(socket: &Path, action: CtlAction, announce: bool) -> Result<(), Box<
                 Ok(Some(event @ CtlToClient::Event { .. })) => {
                     println!("{}", serde_json::to_string(&event)?);
                 }
-                Ok(Some(CtlToClient::Error { message })) => return Err(CtlError(message).into()),
+                Ok(Some(CtlToClient::Error { message, .. })) => {
+                    return Err(CtlError(message).into());
+                }
                 Ok(Some(_)) | Ok(None) => {}
                 Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
                 Err(error) => return Err(error.into()),
@@ -527,6 +586,9 @@ fn transact(socket: &Path, action: CtlAction, announce: bool) -> Result<(), Box<
 
     if matches!(action, CtlAction::Spawn { .. }) {
         reader.get_mut().set_read_timeout(Some(SPAWN_TIMEOUT))?;
+    }
+    if matches!(action, CtlAction::Send { .. }) {
+        reader.get_mut().set_read_timeout(Some(SEND_TIMEOUT))?;
     }
     let report = |value: serde_json::Value| -> Result<(), Box<dyn Error>> {
         if announce {
@@ -558,7 +620,19 @@ fn transact(socket: &Path, action: CtlAction, announce: bool) -> Result<(), Box<
         Some(CtlToClient::Focused { pane_id }) => {
             report(serde_json::json!({ "pane_id": pane_id }))?;
         }
-        Some(CtlToClient::Error { message }) => return Err(CtlError(message).into()),
+        Some(CtlToClient::Error {
+            message,
+            delivered: Some(delivered),
+        }) => return Err(PartialSend { message, delivered }.into()),
+        Some(CtlToClient::Error { message, .. }) => {
+            let raw = matches!(&action, CtlAction::Send { keys, .. } if std::str::from_utf8(keys).is_err());
+            return Err(CtlError(if raw && message == NOTHING_TO_SEND {
+                String::from("that session runs an older p2pmux, which can only be sent UTF-8 text")
+            } else {
+                message
+            })
+            .into());
+        }
         Some(_) => return Err(CtlError(String::from("unexpected ctl reply")).into()),
         None => {
             let message = if matches!(action, CtlAction::Spawn { .. }) {
@@ -652,7 +726,7 @@ mod tests {
         sender.write_all(b":3,\"keys\":\"hi\"}\n").unwrap();
         assert!(matches!(
             read().expect("whole message"),
-            Some(CtlFromClient::Send { pane_id: 3, keys }) if keys == "hi"
+            Some(CtlFromClient::Send { pane_id: 3, keys, .. }) if keys == "hi"
         ));
 
         drop(sender);
@@ -797,7 +871,10 @@ mod tests {
             "someone else is controlling that pane"
         );
         assert_eq!(
-            partial_send_message("someone else is controlling that pane", SEND_CHUNK_BYTES),
+            partial_send_message(
+                "someone else is controlling that pane",
+                SEND_CHUNK_BYTES as u64
+            ),
             format!(
                 "someone else is controlling that pane ({SEND_CHUNK_BYTES} bytes were already delivered)"
             )
@@ -807,9 +884,31 @@ mod tests {
     #[test]
     fn a_long_send_splits_on_a_char_boundary() {
         let text = "é".repeat(SEND_CHUNK_BYTES);
-        let chunks = chunk_send(&text);
+        let chunks = chunk_send(text.as_bytes());
         assert!(chunks.len() > 1);
-        assert_eq!(chunks.concat(), text);
+        assert_eq!(chunks.concat(), text.as_bytes());
         assert!(chunks.iter().all(|chunk| chunk.len() <= SEND_CHUNK_BYTES));
+    }
+
+    #[test]
+    fn a_long_send_never_cuts_a_character_and_carries_bytes_that_are_not_text() {
+        let text = format!("x{}", "é".repeat(SEND_CHUNK_BYTES));
+        for chunk in chunk_send(text.as_bytes()) {
+            assert!(chunk.len() <= SEND_CHUNK_BYTES);
+            assert!(std::str::from_utf8(chunk).is_ok());
+        }
+        // Nothing here starts a character, so there is no better place to cut.
+        let bytes = vec![0x80; SEND_CHUNK_BYTES * 2 + 1];
+        let chunks = chunk_send(&bytes);
+        assert_eq!(chunks.len(), 3);
+        assert_eq!(chunks.concat(), bytes);
+
+        let frame = serde_json::to_vec(&CtlFromClient::Send {
+            pane_id: 1,
+            keys: String::new(),
+            raw: vec![0xff; SEND_CHUNK_BYTES],
+        })
+        .unwrap();
+        assert!(frame.len() < MAX_FRAME, "{} bytes", frame.len());
     }
 }

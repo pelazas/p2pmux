@@ -1,6 +1,7 @@
 //! One local PTY process and its blocking I/O handles.
 
 use std::{
+    collections::VecDeque,
     error::Error,
     ffi::OsString,
     io::{Read, Write},
@@ -73,6 +74,92 @@ impl OutputBacklog {
     }
 }
 
+/// How much one write hands the terminal. Small, so that a pane that ends in the middle of a
+/// long paste can say how much of it was taken.
+const INPUT_WRITE_BYTES: usize = 1024;
+
+/// How much input may wait for a program that is not reading it. More is dropped: nobody types
+/// this much, and it must not grow without end.
+const MAX_QUEUED_INPUT_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Default)]
+struct InputState {
+    chunks: VecDeque<Vec<u8>>,
+    /// Bytes ever accepted for writing, and bytes the terminal has taken of them.
+    queued: u64,
+    written: u64,
+    failed: bool,
+    closed: bool,
+}
+
+/// Input on its way to the child, written by a thread of its own.
+///
+/// A terminal takes about a kilobyte that nobody reads and then makes the writer wait. The
+/// node used to be that writer, so one program busy with something else froze every pane in
+/// the session until it read again.
+#[derive(Default)]
+struct InputQueue {
+    state: Mutex<InputState>,
+    ready: Condvar,
+}
+
+impl InputQueue {
+    fn lock(&self) -> MutexGuard<'_, InputState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn close(&self) {
+        let mut state = self.lock();
+        state.closed = true;
+        state.chunks.clear();
+        self.ready.notify_one();
+    }
+
+    fn run(&self, mut writer: Box<dyn Write + Send>) {
+        loop {
+            let mut state = self
+                .ready
+                .wait_while(self.lock(), |state| {
+                    state.chunks.is_empty() && !state.closed
+                })
+                .unwrap_or_else(PoisonError::into_inner);
+            let Some(chunk) = state.chunks.pop_front() else {
+                return;
+            };
+            drop(state);
+            for piece in chunk.chunks(INPUT_WRITE_BYTES) {
+                let taken = writer.write_all(piece).and_then(|()| writer.flush());
+                let mut state = self.lock();
+                match taken {
+                    Ok(()) => state.written += piece.len() as u64,
+                    Err(_) => {
+                        state.failed = true;
+                        state.chunks.clear();
+                        drop(state);
+                        crate::io_wait::pulse();
+                        return;
+                    }
+                }
+                if state.closed {
+                    return;
+                }
+            }
+            crate::io_wait::pulse();
+        }
+    }
+}
+
+/// How far a pane's input has got. See [`PtyHost::input_progress`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InputProgress {
+    /// Bytes accepted for the pane since it started.
+    pub queued: u64,
+    /// Bytes of those its terminal has taken.
+    pub written: u64,
+    /// The terminal is gone, and the rest will never be taken.
+    pub failed: bool,
+}
+
 static AGENT_SOCKET_PATH: OnceLock<PathBuf> = OnceLock::new();
 
 /// Publish this node's local IPC socket path to every PTY spawned afterwards.
@@ -93,7 +180,7 @@ pub fn set_agent_socket_path(path: PathBuf) {
 
 /// The single local shell PTY used by the Spike 1 terminal.
 pub struct PtyHost {
-    writer: Option<Box<dyn Write + Send>>,
+    input: Arc<InputQueue>,
     master: Option<Box<dyn MasterPty + Send>>,
     child: Option<Box<dyn Child + Send + Sync>>,
     /// `None` once shut down.
@@ -139,8 +226,14 @@ impl PtyHost {
             }
         });
 
+        // Never joined: a write can stay stuck on a terminal that a background job of the
+        // child's still holds open.
+        let input = Arc::new(InputQueue::default());
+        let writer_input = Arc::clone(&input);
+        thread::spawn(move || writer_input.run(writer));
+
         Ok(Self {
-            writer: Some(writer),
+            input,
             master: Some(pair.master),
             child: Some(child),
             output_rx: Some(output_rx),
@@ -280,12 +373,34 @@ impl PtyHost {
         Ok(false)
     }
 
-    /// Write terminal input to the child PTY immediately.
+    /// Queue terminal input for the child. Never waits for the child to read it.
     pub fn write_input(&mut self, bytes: &[u8]) -> Result<(), Box<dyn Error>> {
-        let writer = self.writer.as_mut().ok_or("PTY writer is shut down")?;
-        writer.write_all(bytes)?;
-        writer.flush()?;
+        let mut state = self.input.lock();
+        if state.closed {
+            return Err("PTY writer is shut down".into());
+        }
+        if state.failed {
+            return Err("the terminal is gone".into());
+        }
+        let waiting = (state.queued - state.written) as usize;
+        if bytes.is_empty() || waiting + bytes.len() > MAX_QUEUED_INPUT_BYTES {
+            return Ok(());
+        }
+        state.queued += bytes.len() as u64;
+        state.chunks.push_back(bytes.to_vec());
+        drop(state);
+        self.input.ready.notify_one();
         Ok(())
+    }
+
+    /// How much of what was queued the child's terminal has taken.
+    pub fn input_progress(&self) -> InputProgress {
+        let state = self.input.lock();
+        InputProgress {
+            queued: state.queued,
+            written: state.written,
+            failed: state.failed || state.closed,
+        }
     }
 
     /// Resize the local PTY while retaining its existing reader and writer handles.
@@ -302,13 +417,13 @@ impl PtyHost {
         // First: a reader waiting for room would never see EOF.
         self.output_rx.take();
         self.backlog.close();
+        self.input.close();
         if let Some(mut child) = self.child.take()
             && child.try_wait()?.is_none()
         {
             child.kill()?;
             child.wait()?;
         }
-        self.writer.take();
         self.master.take();
         if let Some(reader_join) = self.reader_join.take() {
             reader_join

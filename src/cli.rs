@@ -828,7 +828,7 @@ fn run_ctl(session: Option<&str>, action: &CtlCommand) -> Result<(), Box<dyn Err
         } => Some(send_payload(*literal, file.as_deref(), keys)?),
         _ => None,
     };
-    if send.as_ref().is_some_and(String::is_empty) {
+    if send.as_ref().is_some_and(Vec::is_empty) {
         return Err(crate::ctl::CtlError(String::from("nothing to send")).into());
     }
     let descriptor = resolve_ctl_session(session)?;
@@ -866,12 +866,12 @@ fn send_payload(
     literal: bool,
     file: Option<&std::path::Path>,
     keys: &[String],
-) -> Result<String, Box<dyn Error>> {
+) -> Result<Vec<u8>, Box<dyn Error>> {
     if file.is_some() && !keys.is_empty() {
         return Err(crate::ctl::CtlError(String::from("pass keys or --file, not both")).into());
     }
     if let Some(path) = file {
-        return std::fs::read_to_string(path).map_err(|error| {
+        return std::fs::read(path).map_err(|error| {
             crate::ctl::CtlError(format!("could not read {}: {error}", path.display())).into()
         });
     }
@@ -882,11 +882,11 @@ fn send_payload(
             ))
             .into());
         }
-        let mut text = String::new();
-        io::stdin().read_to_string(&mut text)?;
-        return Ok(text);
+        let mut payload = Vec::new();
+        io::stdin().read_to_end(&mut payload)?;
+        return Ok(payload);
     }
-    Ok(crate::ctl::interpret_send_keys(keys, literal))
+    Ok(crate::ctl::interpret_send_keys(keys, literal).into_bytes())
 }
 
 fn resolve_ctl_session(
