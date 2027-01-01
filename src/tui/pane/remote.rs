@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use crate::{
     lease::{IDLE_AFTER, LeaseState},
+    protocol::MAX_INPUT_BYTES,
     screen::GuestScreen,
     session::{GuestEvent, GuestPane},
     tui::PaneViewState,
@@ -92,6 +93,10 @@ pub(in crate::tui) fn remote_input_decision(
         };
     }
     RemoteInput::Ignore
+}
+/// Cut `bytes` down to what one input frame carries, and return the rest.
+fn split_first_frame(bytes: &mut Vec<u8>) -> Vec<u8> {
+    bytes.split_off(bytes.len().min(MAX_INPUT_BYTES))
 }
 impl SharedRemotePane {
     pub(in crate::tui) fn new(pane: GuestPane) -> Self {
@@ -187,15 +192,7 @@ impl SharedRemotePane {
             })
         {
             let bytes = std::mem::take(&mut self.held_input);
-            if self
-                .pane
-                .controls
-                .try_input(
-                    self.lease.as_ref().expect("checked lease").epoch,
-                    bytes.clone(),
-                )
-                .is_err()
-            {
+            if !self.send(bytes.clone()) {
                 self.held_input = bytes;
             }
         }
@@ -213,7 +210,6 @@ impl SharedRemotePane {
         let Some(lease) = self.lease.as_ref() else {
             return;
         };
-        let claiming_free_pane = lease.controller_peer_id.is_empty();
         match remote_input_decision(
             &lease.controller_peer_id,
             self.pane.controls.peer_id(),
@@ -222,11 +218,7 @@ impl SharedRemotePane {
             self.last_lease.elapsed() >= IDLE_AFTER,
         ) {
             RemoteInput::Send => {
-                if self.pane.controls.try_input(lease.epoch, bytes).is_ok() && claiming_free_pane {
-                    // The host will answer this byte with a new epoch; hold the rest of
-                    // the burst until it does.
-                    self.pending_control = true;
-                }
+                self.send(bytes);
             }
             RemoteInput::Hold => self.held_input.extend_from_slice(&bytes),
             RemoteInput::Request => {
@@ -238,6 +230,32 @@ impl SharedRemotePane {
             }
             RemoteInput::Ignore => {}
         }
+    }
+
+    /// Send `bytes` under the lease this guest knows, and say whether they were
+    /// queued.
+    ///
+    /// Into a free pane only the first frame goes. The host answers it with a
+    /// new epoch, and anything sent before that arrives is rejected as stale,
+    /// so the rest of the burst is held until it does.
+    fn send(&mut self, mut bytes: Vec<u8>) -> bool {
+        let Some(lease) = self.lease.as_ref() else {
+            return false;
+        };
+        let claiming_free_pane = lease.controller_peer_id.is_empty();
+        let rest = if claiming_free_pane {
+            split_first_frame(&mut bytes)
+        } else {
+            Vec::new()
+        };
+        if self.pane.controls.try_input(lease.epoch, bytes).is_err() {
+            return false;
+        }
+        if claiming_free_pane {
+            self.pending_control = true;
+            self.held_input = rest;
+        }
+        true
     }
 
     pub(in crate::tui) fn release_controller(&mut self) -> bool {
@@ -266,9 +284,17 @@ impl SharedRemotePane {
 mod tests {
 
     use super::{
-        RemoteInput, lease_allows_held_input, reconcile_remote_control_attempt,
-        remote_input_decision,
+        MAX_INPUT_BYTES, RemoteInput, lease_allows_held_input, reconcile_remote_control_attempt,
+        remote_input_decision, split_first_frame,
     };
+
+    #[test]
+    fn only_one_frame_of_a_long_paste_claims_a_free_pane() {
+        let mut bytes = vec![b'z'; MAX_INPUT_BYTES + 5];
+        assert_eq!(split_first_frame(&mut bytes), b"zzzzz");
+        assert_eq!(bytes.len(), MAX_INPUT_BYTES);
+        assert!(split_first_frame(&mut bytes).is_empty());
+    }
 
     #[test]
     fn remote_held_input_follows_the_final_lease_owner() {
