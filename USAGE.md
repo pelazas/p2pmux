@@ -43,7 +43,8 @@ build, which is the first thing to put in a bug report.
 
 Every `create` automatically receives a memorable world-city session name such as `tokyo` or
 `cape-town`; no session name is required. `create --session-name <name>` remains available when
-you want to choose a name explicitly. A joining peer uses the coordinator's session name for its
+you want to choose a name explicitly; it is refused when a session running here already has that
+name. A joining peer uses the coordinator's session name for its
 local chrome and finder record when that name is free locally; on one machine it adds `-2`, `-3`,
 and so on to avoid a collision. Automatically chosen create names avoid live local session names
 the same way.
