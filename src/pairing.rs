@@ -852,6 +852,125 @@ fn atomic_write(path: &Path, text: &str) -> Result<(), PairingError> {
     Ok(())
 }
 
+/// The printable form of an enrolment invitation: the fleet's session ticket
+/// and the secret that admits a machine to it, in one string.
+///
+/// One string because it is meant to be pasted into a provisioning script, and
+/// a form that needs two values pasted in the right order is a form that gets
+/// pasted wrong. Same shape as a join ticket for the same reason — a prefix so
+/// it can be recognized, base64 so it survives YAML.
+pub const ENROL_PREFIX: &str = "p2pmux-enrol-v1:";
+
+/// What an enrolment invitation carries.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct EnrolInvite {
+    /// Where the fleet was meeting when this was minted.
+    ///
+    /// Kept, but no longer the important half. A token pasted into a machine
+    /// image is read months after it was printed, by which time this names a
+    /// session that ended long ago — which is precisely how a machine used to
+    /// enrol into nothing and report success. It is now a first guess that the
+    /// address below corrects.
+    pub ticket: String,
+    /// The standing secret. See [`EnrolToken`].
+    pub secret: String,
+    /// The fleet's permanent address. See [`crate::fleet`].
+    ///
+    /// Optional only so a token minted by an older build still parses. One
+    /// without it enrols a machine that has no way to find the fleet again once
+    /// the ticket above goes stale, so [`crate::fleet`]'s in-session hand-off is
+    /// what rescues it: the first session it shares with a machine that has an
+    /// address is where it gets one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fleet_key: Option<String>,
+}
+
+impl EnrolInvite {
+    pub fn encode(&self) -> String {
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        let json = serde_json::to_vec(self).unwrap_or_default();
+        format!("{ENROL_PREFIX}{}", URL_SAFE_NO_PAD.encode(json))
+    }
+
+    /// Parse one, refusing anything that is not exactly this shape.
+    ///
+    /// Strict on purpose: the failure this has to avoid is a half-understood
+    /// token that enrols a machine into nothing and reports success, which on a
+    /// box with nobody sitting at it is invisible until you go looking for a
+    /// machine that is not there.
+    pub fn decode(input: &str) -> Result<Self, PairingError> {
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        let body = input
+            .trim()
+            .strip_prefix(ENROL_PREFIX)
+            .ok_or_else(|| PairingError::Invalid(String::from("not an enrolment token")))?;
+        let bytes = URL_SAFE_NO_PAD
+            .decode(body)
+            .map_err(|_| PairingError::Invalid(String::from("malformed enrolment token")))?;
+        let invite: Self = serde_json::from_slice(&bytes)
+            .map_err(|_| PairingError::Invalid(String::from("malformed enrolment token")))?;
+        if invite.ticket.is_empty() || invite.secret.is_empty() {
+            return Err(PairingError::Invalid(String::from(
+                "incomplete enrolment token",
+            )));
+        }
+        Ok(invite)
+    }
+}
+
+/// Mint a secret for this fleet, or return the one already minted.
+///
+/// Stable across calls, because the token is meant to live in a provisioning
+/// script: one that changed every time you printed it would silently strand
+/// every machine image built from the last one. Replacing it is
+/// [`revoke_enrolment`] followed by printing a new one, which is an act with a
+/// visible consequence rather than a side effect of looking.
+pub fn enrolment_token(pairing: &mut Pairing, now: u64) -> Result<String, PairingError> {
+    if let Some(token) = &pairing.enrol {
+        return Ok(token.secret.clone());
+    }
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|error| PairingError::Invalid(error.to_string()))?;
+    let secret = bytes
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    pairing.enrol = Some(EnrolToken {
+        secret: secret.clone(),
+        created_at: now,
+    });
+    Ok(secret)
+}
+
+/// Withdraw the standing invitation. Machines already in the fleet stay: they
+/// were enrolled, and unenrolling one is `p2pmux unpair`.
+pub fn revoke_enrolment(pairing: &mut Pairing) -> bool {
+    pairing.enrol.take().is_some()
+}
+
+/// Write a machine that presented this fleet's enrolment secret into the fleet.
+///
+/// The one path into a pairing record that is not a human typing a code, and
+/// it is deliberately narrow: the caller has already checked the secret against
+/// this machine's own record and that the joiner declared itself a machine.
+/// What is left here is the write, and the guard that there is a fleet to write
+/// to at all — a box with no ticket has no fleet, and a machine "enrolled" into
+/// nothing would be a row nobody could reach.
+pub fn enrol_machine(name: &str, machine_id: &str) -> Result<(), PairingError> {
+    let path = pairing_path()?;
+    let mut pairing = load_from(&path)?;
+    if !pairing.can_rejoin() || pairing.enrol.is_none() {
+        return Ok(());
+    }
+    let before = pairing.clone();
+    let identity = (!machine_id.is_empty()).then(|| machine_id.to_owned());
+    pairing.remember(name, identity, None);
+    if pairing == before {
+        return Ok(());
+    }
+    save_to(&path, &pairing)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1738,123 +1857,4 @@ mod tests {
             "the fleet it leaves is still a fleet"
         );
     }
-}
-
-/// The printable form of an enrolment invitation: the fleet's session ticket
-/// and the secret that admits a machine to it, in one string.
-///
-/// One string because it is meant to be pasted into a provisioning script, and
-/// a form that needs two values pasted in the right order is a form that gets
-/// pasted wrong. Same shape as a join ticket for the same reason — a prefix so
-/// it can be recognized, base64 so it survives YAML.
-pub const ENROL_PREFIX: &str = "p2pmux-enrol-v1:";
-
-/// What an enrolment invitation carries.
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
-pub struct EnrolInvite {
-    /// Where the fleet was meeting when this was minted.
-    ///
-    /// Kept, but no longer the important half. A token pasted into a machine
-    /// image is read months after it was printed, by which time this names a
-    /// session that ended long ago — which is precisely how a machine used to
-    /// enrol into nothing and report success. It is now a first guess that the
-    /// address below corrects.
-    pub ticket: String,
-    /// The standing secret. See [`EnrolToken`].
-    pub secret: String,
-    /// The fleet's permanent address. See [`crate::fleet`].
-    ///
-    /// Optional only so a token minted by an older build still parses. One
-    /// without it enrols a machine that has no way to find the fleet again once
-    /// the ticket above goes stale, so [`crate::fleet`]'s in-session hand-off is
-    /// what rescues it: the first session it shares with a machine that has an
-    /// address is where it gets one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fleet_key: Option<String>,
-}
-
-impl EnrolInvite {
-    pub fn encode(&self) -> String {
-        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-        let json = serde_json::to_vec(self).unwrap_or_default();
-        format!("{ENROL_PREFIX}{}", URL_SAFE_NO_PAD.encode(json))
-    }
-
-    /// Parse one, refusing anything that is not exactly this shape.
-    ///
-    /// Strict on purpose: the failure this has to avoid is a half-understood
-    /// token that enrols a machine into nothing and reports success, which on a
-    /// box with nobody sitting at it is invisible until you go looking for a
-    /// machine that is not there.
-    pub fn decode(input: &str) -> Result<Self, PairingError> {
-        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-        let body = input
-            .trim()
-            .strip_prefix(ENROL_PREFIX)
-            .ok_or_else(|| PairingError::Invalid(String::from("not an enrolment token")))?;
-        let bytes = URL_SAFE_NO_PAD
-            .decode(body)
-            .map_err(|_| PairingError::Invalid(String::from("malformed enrolment token")))?;
-        let invite: Self = serde_json::from_slice(&bytes)
-            .map_err(|_| PairingError::Invalid(String::from("malformed enrolment token")))?;
-        if invite.ticket.is_empty() || invite.secret.is_empty() {
-            return Err(PairingError::Invalid(String::from(
-                "incomplete enrolment token",
-            )));
-        }
-        Ok(invite)
-    }
-}
-
-/// Mint a secret for this fleet, or return the one already minted.
-///
-/// Stable across calls, because the token is meant to live in a provisioning
-/// script: one that changed every time you printed it would silently strand
-/// every machine image built from the last one. Replacing it is
-/// [`revoke_enrolment`] followed by printing a new one, which is an act with a
-/// visible consequence rather than a side effect of looking.
-pub fn enrolment_token(pairing: &mut Pairing, now: u64) -> Result<String, PairingError> {
-    if let Some(token) = &pairing.enrol {
-        return Ok(token.secret.clone());
-    }
-    let mut bytes = [0u8; 32];
-    getrandom::fill(&mut bytes).map_err(|error| PairingError::Invalid(error.to_string()))?;
-    let secret = bytes
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-    pairing.enrol = Some(EnrolToken {
-        secret: secret.clone(),
-        created_at: now,
-    });
-    Ok(secret)
-}
-
-/// Withdraw the standing invitation. Machines already in the fleet stay: they
-/// were enrolled, and unenrolling one is `p2pmux unpair`.
-pub fn revoke_enrolment(pairing: &mut Pairing) -> bool {
-    pairing.enrol.take().is_some()
-}
-
-/// Write a machine that presented this fleet's enrolment secret into the fleet.
-///
-/// The one path into a pairing record that is not a human typing a code, and
-/// it is deliberately narrow: the caller has already checked the secret against
-/// this machine's own record and that the joiner declared itself a machine.
-/// What is left here is the write, and the guard that there is a fleet to write
-/// to at all — a box with no ticket has no fleet, and a machine "enrolled" into
-/// nothing would be a row nobody could reach.
-pub fn enrol_machine(name: &str, machine_id: &str) -> Result<(), PairingError> {
-    let path = pairing_path()?;
-    let mut pairing = load_from(&path)?;
-    if !pairing.can_rejoin() || pairing.enrol.is_none() {
-        return Ok(());
-    }
-    let before = pairing.clone();
-    let identity = (!machine_id.is_empty()).then(|| machine_id.to_owned());
-    pairing.remember(name, identity, None);
-    if pairing == before {
-        return Ok(());
-    }
-    save_to(&path, &pairing)
 }
