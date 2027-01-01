@@ -47,6 +47,32 @@ fn run_with_home(home: &Path, args: &[&str]) -> std::process::Output {
         .expect("p2pmux binary should run")
 }
 
+/// `run_with_home`, in a session of its own, so the binary cannot reach the
+/// terminal `cargo test` was typed in through `/dev/tty`.
+fn run_without_a_terminal(home: &Path, args: &[&str]) -> std::process::Output {
+    use std::os::unix::process::CommandExt;
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_p2pmux"));
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .env("HOME", home)
+        .env_remove("XDG_STATE_HOME")
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("P2PMUX_PANE_ID")
+        .env_remove("P2PMUX_SOCK");
+    // SAFETY: `setsid` is async-signal-safe and touches nothing of the parent's.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    command.output().expect("p2pmux binary should run")
+}
+
 #[test]
 fn join_rejects_an_invalid_ticket_without_echoing_it() {
     let output = run(&["join", "not-a-ticket"]);
@@ -842,22 +868,13 @@ fn commands_that_open_the_tui_explain_themselves_without_a_terminal() {
         (vec!["create", "--name", "box"], "p2pmux create"),
         (vec!["--resume"], "p2pmux --resume"),
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_p2pmux"))
-            .args(&args)
-            .stdin(Stdio::null())
-            .env("HOME", &home)
-            .env_remove("XDG_STATE_HOME")
-            .env_remove("XDG_CONFIG_HOME")
-            .env_remove("P2PMUX_PANE_ID")
-            .env_remove("P2PMUX_SOCK")
-            .output()
-            .expect("p2pmux binary should run");
+        let output = run_without_a_terminal(&home, &args);
         assert!(!output.status.success(), "{args:?}");
         let stdout = String::from_utf8(output.stdout).expect("utf-8");
         let stderr = String::from_utf8(output.stderr).expect("utf-8");
         assert!(
             stderr.contains(&format!(
-                "`{command}` needs a terminal (stdin is not a tty); run it from an interactive shell, or `ssh -t`"
+                "`{command}` needs a terminal; run it from an interactive shell, or `ssh -t`"
             )),
             "{args:?} stderr: {stderr}"
         );
@@ -867,12 +884,12 @@ fn commands_that_open_the_tui_explain_themselves_without_a_terminal() {
         );
         assert!(!stdout.contains("TRUST WARNING"), "{args:?}: {stdout}");
     }
-    let output = run_with_home(session.home(), &["join", &ticket]);
+    let output = run_without_a_terminal(session.home(), &["join", &ticket]);
     assert!(!output.status.success());
     let stderr = String::from_utf8(output.stderr).expect("utf-8");
     assert!(
         stderr.contains(
-            "`p2pmux join` needs a terminal (stdin is not a tty); run it from an interactive shell, or `ssh -t`"
+            "`p2pmux join` needs a terminal; run it from an interactive shell, or `ssh -t`"
         ),
         "join stderr: {stderr}"
     );

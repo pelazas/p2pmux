@@ -678,20 +678,22 @@ fn complete_matching(
         .collect()
 }
 
-/// Run the commands that must not pay for an async runtime, returning `None`
-/// for everything else.
+/// Refuse commands that open the TUI when there is no terminal to open it on.
 ///
-/// `notify` is spawned by an agent hook, which fires on every tool call. It
-/// writes one line to a unix socket and exits; standing up a multi-threaded
-/// Tokio runtime — a thread per core, created and torn down — to do that would
-/// cost more than the work, on the agent's own critical path.
-/// Refuse commands that open the TUI when stdin is not a terminal.
-///
-/// crossterm's raw-mode setup opens `/dev/tty` and fails with a bare
-/// `No such device or address (os error 6)` outside a terminal. Name the
+/// Raw mode is set on stdin when that is a terminal and on `/dev/tty` when it
+/// is not, so `echo hi | p2pmux` in a shell has somewhere to draw and is let
+/// through. Only with neither — cron, a script, `ssh` without `-t` — does
+/// setup fail, and it fails with a bare `No such device or address`. Name the
 /// command and the way out instead.
 fn require_terminal(command: &str) -> Result<(), Box<dyn Error>> {
-    if io::stdin().is_terminal() {
+    let controlling_terminal = || {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/tty")
+            .is_ok()
+    };
+    if io::stdin().is_terminal() || controlling_terminal() {
         return Ok(());
     }
     let name = if command.is_empty() {
@@ -700,11 +702,18 @@ fn require_terminal(command: &str) -> Result<(), Box<dyn Error>> {
         format!("p2pmux {command}")
     };
     Err(io::Error::other(format!(
-        "`{name}` needs a terminal (stdin is not a tty); run it from an interactive shell, or `ssh -t`"
+        "`{name}` needs a terminal; run it from an interactive shell, or `ssh -t`"
     ))
     .into())
 }
 
+/// Run the commands that must not pay for an async runtime, returning `None`
+/// for everything else.
+///
+/// `notify` is spawned by an agent hook, which fires on every tool call. It
+/// writes one line to a unix socket and exits; standing up a multi-threaded
+/// Tokio runtime — a thread per core, created and torn down — to do that would
+/// cost more than the work, on the agent's own critical path.
 pub fn run_without_runtime(cli: &Cli) -> Option<Result<(), Box<dyn Error>>> {
     if cli.version {
         println!("p2pmux {}", env!("CARGO_PKG_VERSION"));
