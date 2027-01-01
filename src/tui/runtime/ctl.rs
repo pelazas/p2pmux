@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use crate::{
     ctl::{
-        CtlAgent, CtlMachine, CtlSpawn, agent_id, agent_state_name, event_state_name,
+        CtlAgent, CtlMachine, CtlSending, CtlSpawn, agent_id, agent_state_name, event_state_name,
         is_nested_p2pmux,
     },
     layout::PaneId,
@@ -145,15 +145,21 @@ impl SharedLayoutRuntime {
         self.ctl_results.remove(&request_id)
     }
 
-    pub(crate) fn ctl_send(&mut self, pane_id: u64, keys: &str) -> Result<u64, String> {
+    /// Start sending `keys` to a pane. `Ok(None)` is a pane on another machine, where handing
+    /// them over is all that can be known; otherwise [`Self::ctl_send_progress`] follows them.
+    pub(crate) fn ctl_send(
+        &mut self,
+        pane_id: u64,
+        keys: &[u8],
+    ) -> Result<Option<CtlSending>, String> {
         if keys.is_empty() {
-            return Err(String::from("nothing to send"));
+            return Err(String::from(crate::ctl::NOTHING_TO_SEND));
         }
         let Some(pane) = self.tui.snapshot().panes.get(&pane_id).cloned() else {
             return Err(String::from("no pane with that id"));
         };
         if pane.exited {
-            return Err(String::from("that pane has exited"));
+            return Err(format!("pane {pane_id} has exited"));
         }
         if !self.input_allowed(pane_id) {
             return Err(String::from("input is not allowed on that pane"));
@@ -182,9 +188,55 @@ impl SharedLayoutRuntime {
                 return Err(String::from("someone else is controlling that pane"));
             }
         }
-        self.node_input(Some(pane_id), keys.as_bytes().to_vec())
+        let progress =
+            |runtime: &Self| Some(runtime.local.get(&pane_id)?.host.input_progress().queued);
+        let start = progress(self);
+        self.node_input(Some(pane_id), keys.to_vec())
             .map_err(|error| error.to_string())?
-            .ok_or_else(|| String::from("input is not allowed on that pane"))
+            .ok_or_else(|| String::from("input is not allowed on that pane"))?;
+        Ok(start.zip(progress(self)).map(|(start, end)| CtlSending {
+            pane_id,
+            start,
+            end,
+            written: start,
+            moved: Instant::now(),
+        }))
+    }
+
+    /// Whether a send is over: `None` while the pane's terminal is still taking it, and the
+    /// bytes it took with the reason when it will take no more.
+    pub(crate) fn ctl_send_progress(
+        &self,
+        sending: &mut CtlSending,
+        now: Instant,
+    ) -> Option<Result<(), (String, u64)>> {
+        let pane_id = sending.pane_id;
+        let pane = self.local.get(&pane_id);
+        let progress = pane.map(|pane| pane.host.input_progress());
+        if let Some(progress) = progress {
+            let written = progress.written.clamp(sending.start, sending.end);
+            if written > sending.written {
+                sending.written = written;
+                sending.moved = now;
+            }
+        }
+        if sending.written == sending.end {
+            return Some(Ok(()));
+        }
+        let taken = sending.written - sending.start;
+        if pane.is_none_or(|pane| pane.exited) || progress.is_some_and(|progress| progress.failed) {
+            return Some(Err((format!("pane {pane_id} has exited"), taken)));
+        }
+        if now.saturating_duration_since(sending.moved) >= crate::ctl::SEND_STALL {
+            return Some(Err((
+                format!(
+                    "pane {pane_id} is not reading its input; {} more bytes are waiting for it",
+                    sending.end - sending.written
+                ),
+                taken,
+            )));
+        }
+        None
     }
 
     pub(crate) fn ctl_focus(&mut self, agent: &str) -> Result<u64, String> {
