@@ -58,8 +58,7 @@ pub use runtime::{RolePersist, SharedLayoutRuntime};
 pub(crate) use selection::copy_selection_to_clipboard;
 pub(crate) use share::share_copy_result;
 pub(crate) use snapshot::{
-    LocalScrollback, LocalScrollbackWindow, NodeLeaseSnapshots, NodeScreenSnapshot,
-    NodeScreenSnapshots,
+    LocalScrollback, NodeLeaseSnapshots, NodeScreenSnapshot, NodeScreenSnapshots,
 };
 pub(crate) use state::selection_from_coordinates;
 pub(in crate::tui) use state::{

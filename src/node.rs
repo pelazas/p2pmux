@@ -30,6 +30,7 @@ use crate::{
         AgentOverlaySnapshotRow, AttachmentGate, ClientMessage, NodeMessage, PaneLeaseSnapshot,
         PaneScreenSnapshot, PresenceRow, ScreenUpdate, SessionSummary,
     },
+    screen::FrozenHistory,
     session::{
         HostSession, LayoutControlEvent, SharedLayoutHost,
         join_layout_with_display_name_and_timeout, layout_snapshot_from_state,
@@ -153,7 +154,7 @@ fn selection_copy_reply(request_id: u64, selection: Result<Option<String>, ()>) 
         }
         Ok(Some(_)) => (None, Some("selection too large to copy".into())),
         Ok(None) => (None, None),
-        Err(()) => (None, Some(SCROLLBACK_NOT_OURS.into())),
+        Err(()) => (None, Some(SCROLLBACK_EXPIRED.into())),
     };
     NodeMessage::SelectionCopy {
         request_id,
@@ -802,7 +803,8 @@ fn run_socket_loop(
 ) -> io::Result<()> {
     let gate = AttachmentGate::default();
     let mut client: Option<AttachedClient> = None;
-    let mut frozen_scrollback = BTreeMap::<u64, FrozenScrollback>::new();
+    // The histories this client is scrolled back in, by id, with the pane each is of.
+    let mut frozen_scrollback = BTreeMap::<u64, (u64, Box<FrozenHistory>)>::new();
     let mut next_history_id = 1_u64;
     let mut last_periodic_drain: Option<Instant> = None;
     // The member names this node has already written to the pairing record.
@@ -1224,8 +1226,8 @@ fn run_socket_loop(
                     let (history_id, result) = if let Some(history_id) = history_id {
                         let result = frozen_scrollback
                             .get_mut(&history_id)
-                            .filter(|frozen| frozen.pane_id == pane_id)
-                            .map(|frozen| frozen.viewport(offset));
+                            .filter(|(frozen, _)| *frozen == pane_id)
+                            .map(|(_, history)| (history.total_rows(), history.viewport(offset)));
                         if result.is_none() {
                             unavailable = Some(SCROLLBACK_EXPIRED);
                         }
@@ -1236,28 +1238,14 @@ fn run_socket_loop(
                             // because a stale id receives an explicit unavailable response.
                             frozen_scrollback.clear();
                         }
-                        frozen_scrollback.retain(|_, frozen| frozen.pane_id != pane_id);
+                        frozen_scrollback.retain(|_, (frozen, _)| *frozen != pane_id);
                         let history_id = next_history_id;
                         next_history_id = next_history_id.wrapping_add(1).max(1);
                         let result = match node.node_local_scrollback(pane_id) {
-                            crate::tui::LocalScrollback::Window(window) => {
-                                // Freeze first, then read through the map: `viewport` needs `&mut`
-                                // now that it moves the stored screen instead of copying it.
-                                frozen_scrollback.insert(
-                                    history_id,
-                                    FrozenScrollback {
-                                        pane_id,
-                                        total_rows: window.total_rows,
-                                        screen: window.screen,
-                                        lines: window.lines,
-                                    },
-                                );
-                                Some(
-                                    frozen_scrollback
-                                        .get_mut(&history_id)
-                                        .expect("the frozen session was just inserted")
-                                        .viewport(offset),
-                                )
+                            crate::tui::LocalScrollback::Window(mut history) => {
+                                let window = (history.total_rows(), history.viewport(offset));
+                                frozen_scrollback.insert(history_id, (pane_id, history));
+                                Some(window)
                             }
                             // Nothing has scrolled off it yet. The wheel has
                             // nowhere to go and there is nothing to say about
@@ -1310,9 +1298,13 @@ fn run_socket_loop(
                         cursor_row,
                         cursor_col,
                     );
+                    let history = frozen_scrollback
+                        .values()
+                        .find(|(frozen, _)| *frozen == pane_id)
+                        .map(|(_, history)| &**history);
                     let _ = client.writer.enqueue(selection_copy_reply(
                         request_id,
-                        node.runtime.node_selection_text(selection),
+                        node.runtime.node_selection_text(selection, history),
                     ));
                     did_work = true;
                 }
@@ -1450,46 +1442,6 @@ fn run_socket_loop(
             Some(backoff) => park_node(&listener, client.as_ref(), &ctl_clients, &wake, backoff),
             None => std::thread::yield_now(),
         }
-    }
-}
-
-struct FrozenScrollback {
-    pane_id: u64,
-    total_rows: u64,
-    screen: vt100::Screen,
-    lines: Vec<crate::screen::HistoryLine>,
-}
-
-impl FrozenScrollback {
-    /// Moves the frozen screen's own offset rather than cloning it.
-    ///
-    /// The clone this replaces copied every retained row — up to `SCROLLBACK_LINES`
-    /// separate `Vec<Cell>` allocations — on a screen the session already owns and
-    /// nothing else can observe. That is 1.4ms at 24x80 and 5.7ms at 50x200 once
-    /// history fills, paid on the socket loop for every wheel notch, while
-    /// `set_scrollback` itself is a field write. Offsets are absolute, so
-    /// successive calls need no restore.
-    fn viewport(&mut self, offset: u64) -> (u64, Vec<u8>) {
-        let offset = offset.min(self.total_rows);
-        self.screen.set_scrollback(offset as usize);
-        // The parser only keeps a short buffer. An offset it still has is the
-        // screen itself; an older one is redrawn from the stored lines.
-        if self.screen.scrollback() as u64 == offset {
-            let snapshot = crate::screen::snapshot_payload(&self.screen)
-                .expect("host scrollback viewport must fit the screen codec")
-                .as_ref()
-                .to_vec();
-            return (self.total_rows, snapshot);
-        }
-        let (rows, cols) = self.screen.size();
-        let snapshot = crate::screen::snapshot_history_viewport(
-            &self.lines,
-            self.total_rows,
-            rows,
-            cols,
-            offset,
-        );
-        (self.total_rows, snapshot)
     }
 }
 
@@ -3304,14 +3256,8 @@ mod tests {
     fn frozen_scrollback_viewport_uses_the_host_screen_codec() {
         let mut host = HostScreen::new(2, 6).unwrap();
         host.process_pty(b"one\r\ntwo\r\nthree\r\nfour").unwrap();
-        let (total_rows, _) = host.history_metadata();
-        let mut frozen = FrozenScrollback {
-            pane_id: 1,
-            total_rows,
-            screen: host.screen().clone(),
-            lines: host.frozen_lines(),
-        };
-        let (_, payload) = frozen.viewport(1);
+        let mut frozen = host.freeze();
+        let payload = frozen.viewport(1);
         let mut guest = crate::screen::GuestScreen::new();
         guest.apply_snapshot(1, &payload).unwrap();
         let mut expected = host.screen().clone();
@@ -3323,7 +3269,7 @@ mod tests {
     }
 
     /// `viewport` moves the frozen screen's own offset instead of cloning it, so the
-    /// session has to stay reusable: a wheel burst asks the same `FrozenScrollback`
+    /// session has to stay reusable: a wheel burst asks the same `FrozenHistory`
     /// for many offsets, out of order, and every answer must still match a screen
     /// parked at that offset.
     #[test]
@@ -3336,12 +3282,7 @@ mod tests {
             total_rows >= 3,
             "expected retained history, got {total_rows}"
         );
-        let mut frozen = FrozenScrollback {
-            pane_id: 1,
-            total_rows,
-            screen: host.screen().clone(),
-            lines: host.frozen_lines(),
-        };
+        let mut frozen = host.freeze();
         let expected = |offset: usize| {
             let mut screen = host.screen().clone();
             screen.set_scrollback(offset);
@@ -3349,8 +3290,8 @@ mod tests {
         };
         // Ascend, descend, then repeat an offset already served.
         for offset in [1_u64, 2, 3, 2, 0, 3, 3] {
-            let (rows, payload) = frozen.viewport(offset);
-            assert_eq!(rows, total_rows);
+            let payload = frozen.viewport(offset);
+            assert_eq!(frozen.total_rows(), total_rows);
             let mut guest = crate::screen::GuestScreen::new();
             guest.apply_snapshot(1, &payload).unwrap();
             assert_eq!(
@@ -3360,7 +3301,7 @@ mod tests {
             );
         }
         // An offset past the retained history clamps rather than wrapping.
-        let (_, clamped) = frozen.viewport(total_rows + 50);
+        let clamped = frozen.viewport(total_rows + 50);
         let mut guest = crate::screen::GuestScreen::new();
         guest.apply_snapshot(1, &clamped).unwrap();
         assert_eq!(
@@ -3807,14 +3748,14 @@ mod tests {
     }
 
     #[test]
-    fn remote_history_selection_is_unavailable_instead_of_blank_lines() {
+    fn a_selection_over_history_that_is_gone_is_unavailable_instead_of_blank_lines() {
         assert!(matches!(
             selection_copy_reply(9, Err(())),
             NodeMessage::SelectionCopy {
                 request_id: 9,
                 text: None,
                 unavailable: Some(reason),
-            } if reason == SCROLLBACK_NOT_OURS
+            } if reason == SCROLLBACK_EXPIRED
         ));
     }
 }

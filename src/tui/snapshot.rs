@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use crate::{
     layout::PaneId,
-    screen::{HistoryLine, ScreenFrame},
+    screen::{FrozenHistory, ScreenFrame},
 };
 
 pub(crate) enum NodeScreenSnapshot {
@@ -21,14 +21,6 @@ pub(crate) enum NodeScreenSnapshot {
 }
 pub(crate) type NodeScreenSnapshots = BTreeMap<PaneId, NodeScreenSnapshot>;
 pub(crate) type NodeLeaseSnapshots = BTreeMap<PaneId, (bool, Option<Vec<u8>>, bool)>;
-#[derive(Clone, Debug)]
-pub(crate) struct LocalScrollbackWindow {
-    pub total_rows: u64,
-    pub screen: vt100::Screen,
-    /// Scrollback and the live rows, oldest first. The screen above only still
-    /// holds the parser's short buffer; this is the rest of the history.
-    pub lines: Vec<HistoryLine>,
-}
 
 /// Why a node did or did not hand over a pane's history.
 ///
@@ -42,7 +34,7 @@ pub(crate) struct LocalScrollbackWindow {
 /// screen, so the indirection costs nothing worth measuring.
 #[derive(Clone, Debug)]
 pub(crate) enum LocalScrollback {
-    Window(Box<LocalScrollbackWindow>),
+    Window(Box<FrozenHistory>),
     /// Nothing has scrolled off this pane yet.
     Empty,
     /// A full-screen program owns the pane, and its screen is not scrollback.

@@ -33,6 +33,10 @@ No protocol change: the wire pin stays 12.
 
 - A tab bar with too many tabs counts the hidden ones and keeps the link badge (#171).
 - A bell in a pane on this machine rings your terminal (#167).
+- The wheel scrolls back in a pane that is still printing, and a copy made there is of the lines on
+  screen. The wheel did nothing until the output stopped, and the copy held newer lines.
+- Lines far back in a pane's history keep their own colours and no longer spill over the next line
+  after the pane was made narrower.
 - Selecting text survives somebody joining, and other updates that move nothing.
 - A program that turns off arrow keys from the wheel stops getting them (#215).
 - Panes set `COLORTERM=truecolor` (#176).

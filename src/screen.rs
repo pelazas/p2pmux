@@ -425,6 +425,8 @@ impl vt100::Callbacks for PaneCallbacks {
 pub(crate) struct HistoryLine {
     bytes: Vec<u8>,
     wrapped: bool,
+    /// How wide the pane was when this line left the screen.
+    cols: u16,
 }
 
 pub struct HostScreen {
@@ -662,20 +664,9 @@ impl HostScreen {
             return screen;
         }
         let (rows, cols) = self.parser.screen().size();
-        let scrollback = self.history.len();
-        let mut lines: Vec<&HistoryLine> = Vec::with_capacity(scrollback + usize::from(rows));
-        lines.extend(self.history.iter());
         let visible = self.visible_lines();
-        lines.extend(visible.iter());
-        let start = scrollback.saturating_sub(offset);
-        let end = (start + usize::from(rows)).min(lines.len());
-        let mut parser = vt100::Parser::new(rows, cols, 0);
-        for (index, line) in lines[start..end].iter().enumerate() {
-            let cup = format!("\x1b[{};1H", index + 1);
-            parser.process(cup.as_bytes());
-            parser.process(&line.bytes);
-        }
-        parser.screen().clone()
+        let start = self.history.len().saturating_sub(offset);
+        redraw(self.history.iter().chain(&visible).skip(start), rows, cols)
     }
 
     fn visible_lines(&self) -> Vec<HistoryLine> {
@@ -687,17 +678,28 @@ impl HostScreen {
             .map(|(index, bytes)| HistoryLine {
                 bytes,
                 wrapped: screen.row_wrapped(index as u16),
+                cols,
             })
             .collect()
     }
 
-    /// Scrollback plus the live rows, oldest first. What a frozen browse
-    /// session scrolls through once the parser has let the older lines go.
-    pub(crate) fn frozen_lines(&self) -> Vec<HistoryLine> {
-        let mut lines = Vec::with_capacity(self.history.len());
+    /// The pane as it is now, to scroll back through while it goes on printing.
+    pub(crate) fn freeze(&self) -> FrozenHistory {
+        let mut screen = self.parser.screen().clone();
+        screen.set_scrollback(usize::MAX);
+        let recent_rows = screen.scrollback();
+        let (rows, cols) = screen.size();
+        let mut lines = Vec::with_capacity(self.history.len() + usize::from(rows));
         lines.extend(self.history.iter().cloned());
         lines.extend(self.visible_lines());
-        lines
+        FrozenHistory {
+            rows,
+            cols,
+            total_rows: self.history_metadata().0,
+            screen,
+            recent_rows,
+            lines,
+        }
     }
 
     /// Compatibility helper for callers that need the newest window.
@@ -731,40 +733,87 @@ impl HostScreen {
         self.parser.process(bytes);
         let (scrolled, rows) = self.parser.screen_mut().take_scrolled_rows();
         self.history_end = self.history_end.saturating_add(scrolled);
-        self.history.extend(
-            rows.into_iter()
-                .map(|(bytes, wrapped)| HistoryLine { bytes, wrapped }),
-        );
+        let cols = self.parser.screen().size().1;
+        self.history
+            .extend(rows.into_iter().map(|(bytes, wrapped)| HistoryLine {
+                bytes,
+                wrapped,
+                cols,
+            }));
         let excess = self.history.len().saturating_sub(SCROLLBACK_LINES);
         self.history.drain(..excess);
     }
 }
 
-/// A viewport of stored lines, for a browse offset the live parser no longer reaches.
+/// Draw the first `rows` of `lines` on a screen of their own.
 ///
-/// `lines` is scrollback and then the live rows, oldest first. `offset` skips
-/// that many rows back from the live edge, the same count `set_scrollback` takes.
-pub(crate) fn snapshot_history_viewport(
-    lines: &[HistoryLine],
-    scrollback_rows: u64,
-    rows: u16,
-    cols: u16,
-    offset: u64,
-) -> Vec<u8> {
-    let rows = rows.max(1);
-    let cols = cols.max(1);
-    let scrollback = scrollback_rows.min(lines.len() as u64) as usize;
-    let start = scrollback.saturating_sub(offset as usize);
-    let end = (start + usize::from(rows)).min(lines.len());
-    let mut parser = vt100::Parser::new(rows, cols, 0);
-    for (index, line) in lines[start..end].iter().enumerate() {
-        let cup = format!("\x1b[{};1H", index + 1);
-        parser.process(cup.as_bytes());
+/// Each line starts from default colours, as it was stored. One from before the pane was made
+/// narrower is clipped to its own row, as the live screen clips it: drawn at the new width it
+/// would run over the line below.
+fn redraw<'a>(lines: impl Iterator<Item = &'a HistoryLine>, rows: u16, cols: u16) -> vt100::Screen {
+    let lines: Vec<_> = lines.take(usize::from(rows)).collect();
+    let widest = lines.iter().map(|line| line.cols).max().unwrap_or(cols);
+    let mut parser = vt100::Parser::new(rows, widest.max(cols), 0);
+    for (index, line) in lines.iter().enumerate() {
+        parser.process(format!("\x1b[{};1H\x1b[m", index + 1).as_bytes());
         parser.process(&line.bytes);
     }
-    snapshot_payload(parser.screen())
-        .map(|snapshot| snapshot.as_ref().to_vec())
-        .unwrap_or_default()
+    let screen = parser.screen_mut();
+    screen.set_size(rows, cols);
+    for (row, line) in (0..rows).zip(&lines) {
+        screen.set_row_wrapped(row, line.wrapped && line.cols == cols);
+    }
+    screen.clone()
+}
+
+/// A pane's scrollback and live rows at one moment.
+#[derive(Clone, Debug)]
+pub(crate) struct FrozenHistory {
+    rows: u16,
+    cols: u16,
+    total_rows: u64,
+    /// The parser's own screen, which still reaches back `recent_rows`.
+    screen: vt100::Screen,
+    recent_rows: usize,
+    /// Scrollback and then the live rows, oldest first.
+    lines: Vec<HistoryLine>,
+}
+
+impl FrozenHistory {
+    pub(crate) fn total_rows(&self) -> u64 {
+        self.total_rows
+    }
+
+    /// The screen `offset` rows back from the live edge.
+    pub(crate) fn view_at(&self, offset: usize) -> vt100::Screen {
+        let offset = offset.min(self.total_rows as usize);
+        if offset <= self.recent_rows {
+            let mut screen = self.screen.clone();
+            screen.set_scrollback(offset);
+            return screen;
+        }
+        self.redraw_at(offset)
+    }
+
+    /// That screen as a snapshot a client can draw.
+    ///
+    /// Asked for on every wheel notch, so a recent one moves the frozen screen's own offset,
+    /// which is a field write, rather than cloning the screen.
+    pub(crate) fn viewport(&mut self, offset: u64) -> Vec<u8> {
+        let offset = offset.min(self.total_rows) as usize;
+        let snapshot = if offset <= self.recent_rows {
+            self.screen.set_scrollback(offset);
+            snapshot_payload(&self.screen)
+        } else {
+            snapshot_payload(&self.redraw_at(offset))
+        };
+        snapshot.map(|bytes| bytes.to_vec()).unwrap_or_default()
+    }
+
+    fn redraw_at(&self, offset: usize) -> vt100::Screen {
+        let start = (self.total_rows as usize).saturating_sub(offset);
+        redraw(self.lines.iter().skip(start), self.rows, self.cols)
+    }
 }
 
 /// One logical line of the visible grid, joined back across the soft wraps the
@@ -1580,6 +1629,61 @@ mod tests {
         batches
     }
 
+    /// Rows the parser has let go of are drawn again from stored bytes, and have to come back
+    /// the way the parser itself would have shown them.
+    #[test]
+    fn old_history_is_drawn_like_recent_history() {
+        let mut host = HostScreen::new(4, 20).unwrap();
+        let mut recent = vt100::Parser::new(4, 20, super::SCROLLBACK_LINES);
+        let mut both = |host: &mut HostScreen, bytes: &str| {
+            host.process_pty(bytes.as_bytes()).unwrap();
+            recent.process(bytes.as_bytes());
+        };
+        for index in 0..60 {
+            both(
+                &mut host,
+                &format!(
+                    "\x1b[41mred {index}\x1b[K\r\n\x1b[mplain {index}\r\n\
+                     a long line, number {index}, that wraps\r\n"
+                ),
+            );
+        }
+        for offset in [1, 70, 100, 151, host.retained_scrollback()] {
+            recent.screen_mut().set_scrollback(offset);
+            let (rows, expected) = (4, recent.screen());
+            let drawn = host.view_at(offset);
+            for row in 0..rows {
+                assert_eq!(
+                    drawn.row_wrapped(row),
+                    expected.row_wrapped(row),
+                    "{offset} {row}"
+                );
+                for col in 0..20 {
+                    assert_eq!(
+                        drawn.cell(row, col),
+                        expected.cell(row, col),
+                        "offset {offset}, row {row}, column {col}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_line_older_than_a_narrowing_is_clipped_to_its_own_row() {
+        let mut host = HostScreen::new(3, 20).unwrap();
+        for _ in 0..100 {
+            host.process_pty(b"0123456789abcdefghi\r\nx\r\n").unwrap();
+        }
+        host.resize(3, 10).unwrap();
+        let view = host.view_at(150);
+        let drawn: Vec<String> = view.rows(0, 10).collect();
+        assert!(
+            drawn == ["0123456789", "x", "0123456789"] || drawn == ["x", "0123456789", "x"],
+            "{drawn:?}"
+        );
+    }
+
     #[test]
     /// The count a scroll can reach is the count `retained_scrollback` reports,
     /// including lines the parser itself has already dropped.
@@ -1941,7 +2045,7 @@ mod tests {
 
         assert!(batched.retained_scrollback() > 500);
         assert_eq!(batched.history_metadata(), split.history_metadata());
-        assert!(batched.frozen_lines() == split.frozen_lines());
+        assert!(batched.freeze().lines == split.freeze().lines);
     }
 
     #[test]
@@ -1961,7 +2065,8 @@ mod tests {
         host.process_pty(b"one\r\ntwo\r\nthree\x1bcfour\r\nfive\r\nsix")
             .expect("output");
         let history: Vec<_> = host
-            .frozen_lines()
+            .freeze()
+            .lines
             .iter()
             .map(|line| String::from_utf8_lossy(&line.bytes).into_owned())
             .collect();
