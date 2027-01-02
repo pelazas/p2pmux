@@ -451,7 +451,7 @@ pub fn run_on(
     let mut reset_outer_pending = false;
     let mut copied_lines = None;
     let mut footer_notice = None;
-    let mut link_summary: Option<String> = None;
+    let mut link: Option<String> = None;
     let mut dirty = false;
     let mut node_ended = false;
     let mut attach_error = None;
@@ -793,7 +793,7 @@ pub fn run_on(
                         // An empty list means every peer disconnected, which must clear
                         // the badge: a stale `direct 30ms` beside a dead session is worse
                         // than showing nothing.
-                        link_summary = crate::transport::link_summary(&paths);
+                        link = crate::transport::link_summary(&paths);
                         dirty = true;
                     }
                     NodeMessage::Rosters { rosters } => {
@@ -878,7 +878,10 @@ pub fn run_on(
             dirty = true;
         }
         if dirty {
-            if let Some(tui) = tui.as_ref() {
+            if let Some(tui) = tui.as_mut() {
+                // Here rather than where it arrives, which can be before there is a view.
+                tui.set_link(link.clone());
+                let tui = &*tui;
                 if reset_outer_pending {
                     let area = terminal.size()?.into();
                     clear_before_first_frame(&mut terminal, area)?;
@@ -922,7 +925,6 @@ pub fn run_on(
                             notice: share_notice.as_deref(),
                         },
                         Some(&local_peer_id),
-                        link_summary.as_deref(),
                     );
                 })?;
                 let style = screens

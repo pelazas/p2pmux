@@ -231,6 +231,7 @@ impl SharedLayoutRuntime {
                 // The legacy foreground path owns the transport directly, so unlike the
                 // node+client split it can read the link state without an IPC hop.
                 let link = crate::transport::link_summary(&self.peer_paths());
+                self.tui.set_link(link);
                 terminal.draw(|frame| {
                     render_shared_multi_pane(
                         frame,
@@ -247,7 +248,6 @@ impl SharedLayoutRuntime {
                             code_pending: self.invite.code_pending,
                             notice: self.share_notice.as_deref(),
                         },
-                        link.as_deref(),
                     );
                 })?;
                 end_synchronized_output()?;

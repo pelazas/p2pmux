@@ -12,6 +12,7 @@ mod scrollback;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ops::RangeInclusive,
     time::Instant,
 };
 
@@ -32,7 +33,8 @@ use crate::{
         },
         render::panes::{
             TAB_BAR_SEPARATOR, TOP_BAR_BRAND, TOP_BAR_BRAND_SEPARATOR, TOP_BAR_TITLE_MAX_WIDTH,
-            inbox_segment, inbox_segment_width, tab_label, tab_presence_width,
+            inbox_segment, inbox_segment_width, tab_label, tab_presence_width, tabs_after_marker,
+            tabs_before_marker,
         },
         text::{text_width, truncate_trailing},
     },
@@ -181,7 +183,56 @@ pub struct MultiPaneTui {
     /// Whether the coordinator is refusing new peers. Mirrored from the node rather than
     /// derived, because only the coordinator knows it and any peer may be drawing it.
     pub(in crate::tui) session_locked: bool,
+    /// How the session's peers are reached, as the tab bar says it. Here rather than handed to
+    /// the renderer, because it decides how many tabs fit and so where a click lands.
+    pub(in crate::tui) link: Option<String>,
 }
+/// The room taken by the markers that say how many of `all` are off each end of `shown`.
+fn markers_width(all: RangeInclusive<usize>, shown: &RangeInclusive<usize>) -> u16 {
+    let before = shown.start().saturating_sub(*all.start());
+    let after = all.end().saturating_sub(*shown.end());
+    let width = |hidden, marker: fn(usize) -> String| match hidden {
+        0 => 0,
+        hidden => text_width(&marker(hidden)),
+    };
+    width(before, tabs_before_marker).saturating_add(width(after, tabs_after_marker))
+}
+
+/// The room `shown` takes, with the separators between its tabs.
+fn tabs_width(widths: &[u16], separator: u16, shown: &RangeInclusive<usize>) -> u16 {
+    let gaps = u16::try_from(shown.end() - shown.start()).unwrap_or(u16::MAX);
+    widths[shown.clone()]
+        .iter()
+        .fold(separator.saturating_mul(gaps), |total, width| {
+            total.saturating_add(*width)
+        })
+}
+
+/// Which tabs to draw in `room`, or `None` when the active one does not fit whole.
+///
+/// The bar used to start at tab one and run off the right edge, and on a hundred columns with
+/// nine tabs the active one was not drawn at all. So the strip scrolls, by the least it can:
+/// tabs are dropped from the left only until the active one fits. What is off either end is
+/// counted in a marker there, which is part of what has to fit (issue #171).
+fn tab_window(
+    widths: &[u16],
+    separator: u16,
+    active: usize,
+    room: u16,
+) -> Option<RangeInclusive<usize>> {
+    let all = 0..=widths.len().checked_sub(1)?;
+    let fits = |shown: &RangeInclusive<usize>| {
+        markers_width(all.clone(), shown).saturating_add(tabs_width(widths, separator, shown))
+            <= room
+    };
+    (0..=active).find_map(|first| {
+        (active..=*all.end())
+            .rev()
+            .map(|last| first..=last)
+            .find(fits)
+    })
+}
+
 impl MultiPaneTui {
     pub fn new(snapshot: LayoutSnapshot) -> Result<Self, LayoutError> {
         Self::with_theme(snapshot, UiTheme::default())
@@ -265,6 +316,7 @@ impl MultiPaneTui {
             detachable: false,
             resize_drag: None,
             session_locked: false,
+            link: None,
             mouse_forwarding: false,
             focus_report: None,
             pending_share_copy: None,
@@ -669,62 +721,52 @@ impl MultiPaneTui {
                 .saturating_add(tab_presence_width(self.tab_watchers(tab.tab_id).len()))
             })
             .collect::<Vec<_>>();
-        let first = self.first_visible_tab(&widths, x, right, separator);
+        let active = self
+            .snapshot
+            .tabs
+            .iter()
+            .position(|tab| self.is_active_tab(tab.tab_id))
+            .unwrap_or(0);
+        // In steps, so that a round trip going from 9ms to 10ms does not move the tabs.
+        let badge = self
+            .link_badge()
+            .map_or(0, |badge| (text_width(&badge) + 1).next_multiple_of(4));
+        let last = widths.len().saturating_sub(1);
+        let whole = |right: u16| {
+            tab_window(&widths, separator, active, right.saturating_sub(x))
+                .map(|shown| (shown, right))
+        };
+        let (mut shown, mut right) = whole(right.saturating_sub(badge))
+            .or_else(|| whole(right))
+            // Not even the active tab fits whole, so it has the bar to itself and is cut.
+            .unwrap_or((active..=active, right));
+        x = x.saturating_add(markers_width(0..=*shown.end(), &shown));
+        // The last tab cut short says more than a marker counting one, if there is room for a
+        // letter of it or for somebody's dot.
+        let end = x.saturating_add(tabs_width(&widths, separator, &shown));
+        if *shown.end() + 1 == last && end.saturating_add(separator).saturating_add(2) <= right {
+            shown = *shown.start()..=last;
+        }
+        right = right.saturating_sub(markers_width(*shown.start()..=last, &shown));
         self.snapshot
             .tabs
             .iter()
             .enumerate()
             .map(|(index, tab)| {
-                // Scrolled past. Zero width is what the renderer and the click
-                // map both already read as "not on screen".
-                if index < first {
+                // Off the bar. Zero width is what the renderer and the click map both read
+                // as "not on screen".
+                if !shown.contains(&index) {
                     return (tab.tab_id, Rect::new(x, tab_bar.y, 0, tab_bar.height));
                 }
-                if index > first {
+                if index > *shown.start() {
                     x = x.saturating_add(separator);
                 }
-                let label_width = widths[index];
-                let width = right.saturating_sub(x).min(label_width);
+                let width = right.saturating_sub(x).min(widths[index]);
                 let rect = Rect::new(x, tab_bar.y, width, tab_bar.height);
-                x = x.saturating_add(label_width);
+                x = x.saturating_add(width);
                 (tab.tab_id, rect)
             })
             .collect()
-    }
-
-    /// The first tab to draw, so that the tab you are on is one of them.
-    ///
-    /// The bar used to start at tab one and run off the right edge, which on a
-    /// hundred-column terminal with nine tabs meant the active tab -- the one
-    /// whose panes fill the screen below -- was not drawn at all. Nothing on
-    /// screen said which tab you were on, and the highlight that answers that
-    /// question was off the end of the row.
-    ///
-    /// So the strip scrolls, by the least it can: tabs are dropped from the
-    /// left only until the active one fits. Numbered labels make that legible
-    /// on their own -- a bar starting at `Tab #4` says what is missing.
-    fn first_visible_tab(&self, widths: &[u16], start_x: u16, right: u16, separator: u16) -> usize {
-        let Some(active) = self
-            .snapshot
-            .tabs
-            .iter()
-            .position(|tab| self.is_active_tab(tab.tab_id))
-        else {
-            return 0;
-        };
-        let mut first = 0;
-        while first < active {
-            let gaps = u16::try_from(active - first).unwrap_or(u16::MAX);
-            let needed = widths[first..=active]
-                .iter()
-                .fold(0u16, |total, width| total.saturating_add(*width))
-                .saturating_add(separator.saturating_mul(gaps));
-            if start_x.saturating_add(needed) <= right {
-                break;
-            }
-            first += 1;
-        }
-        first
     }
 
     pub(in crate::tui) fn tab_has_unread_agent_pane(&self, tab: &crate::layout::Tab) -> bool {
@@ -775,6 +817,20 @@ impl MultiPaneTui {
     /// Mirror the coordinator's current session lock, for display and for the toggle.
     pub fn set_session_locked(&mut self, locked: bool) {
         self.session_locked = locked;
+    }
+
+    /// Say how this session's peers are reached, or that there are none.
+    pub fn set_link(&mut self, link: Option<String>) {
+        self.link = link.filter(|link| !link.is_empty());
+    }
+
+    /// What the right end of the tab bar says, if anything.
+    pub(in crate::tui) fn link_badge(&self) -> Option<String> {
+        match (self.session_locked, self.link.as_deref()) {
+            (true, Some(link)) => Some(format!("locked · {link}")),
+            (true, None) => Some(String::from("locked")),
+            (false, link) => link.map(str::to_owned),
+        }
     }
 
     pub fn session_locked(&self) -> bool {

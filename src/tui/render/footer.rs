@@ -851,7 +851,6 @@ mod tests {
                          (remote, alternate screen, or stale history)",
                     ),
                     crate::tui::ShareView::default(),
-                    None,
                 );
             })
             .expect("render");
