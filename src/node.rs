@@ -542,6 +542,8 @@ pub async fn run_background(bootstrap: NodeBootstrap) -> Result<(), Box<dyn Erro
     };
     let store = SessionStore::for_current_user()?;
     let _ = fs::remove_file(&descriptor.socket_path);
+    // Before the socket is there to be seen: from then on this is a session somebody can stop.
+    let stop = StopSignal::catch();
     let listener = UnixListener::bind(&descriptor.socket_path)?;
     listener.set_nonblocking(true)?;
     store.write(&descriptor)?;
@@ -555,6 +557,7 @@ pub async fn run_background(bootstrap: NodeBootstrap) -> Result<(), Box<dyn Erro
         &store,
         bootstrap.supervisor,
         bootstrap.tether,
+        &stop,
     );
     // `SharedLayoutRuntime` owns a Tokio handle for its asynchronous pane/control cleanup.
     // The node itself runs on this runtime, so perform that blocking teardown outside its worker.
@@ -787,6 +790,7 @@ fn run_socket_loop(
     store: &SessionStore,
     supervisor: Option<Supervisor>,
     mut tether: Tether,
+    stop: &StopSignal,
 ) -> io::Result<()> {
     let gate = AttachmentGate::default();
     let mut client: Option<AttachedClient> = None;
@@ -810,7 +814,6 @@ fn run_socket_loop(
     // Before any pane can print. The reader thread's pulse is a no-op until this.
     crate::io_wait::enable();
     let wake = crate::io_wait::reader()?;
-    let stop = StopSignal::catch();
     loop {
         if let Some(name) = stop.received() {
             let reason = format!("stopped by signal {name}");
