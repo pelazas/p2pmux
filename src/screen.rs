@@ -9,7 +9,7 @@ use std::{
 
 use crate::{
     kitty_keyboard::KittyKeyboardTracker,
-    protocol::{MAX_DELTA_BYTES, MAX_SNAPSHOT_BYTES},
+    protocol::{HistoryPage, HistoryRow, MAX_DELTA_BYTES, MAX_SNAPSHOT_BYTES},
 };
 
 pub const SCREEN_CODEC_VERSION: u8 = 1;
@@ -419,6 +419,9 @@ impl vt100::Callbacks for PaneCallbacks {
     }
 }
 
+/// What a row costs on the wire besides its bytes, near enough to size a page by.
+const HISTORY_ROW_OVERHEAD: usize = 12;
+
 /// One row that has scrolled off the live screen, stored as the bytes that
 /// redraw it rather than as a cell for every column.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -689,15 +692,16 @@ impl HostScreen {
         screen.set_scrollback(usize::MAX);
         let recent_rows = screen.scrollback();
         let (rows, cols) = screen.size();
-        let mut lines = Vec::with_capacity(self.history.len() + usize::from(rows));
-        lines.extend(self.history.iter().cloned());
+        // None while a full-screen program has the pane.
+        let total_rows = self.history_metadata().0;
+        let mut lines = VecDeque::with_capacity(total_rows as usize + usize::from(rows));
+        lines.extend(self.history.iter().take(total_rows as usize).cloned());
         lines.extend(self.visible_lines());
         FrozenHistory {
             rows,
             cols,
-            total_rows: self.history_metadata().0,
-            screen,
-            recent_rows,
+            total_rows,
+            recent: Some((screen, recent_rows)),
             lines,
         }
     }
@@ -767,32 +771,58 @@ fn redraw<'a>(lines: impl Iterator<Item = &'a HistoryLine>, rows: u16, cols: u16
 }
 
 /// A pane's scrollback and live rows at one moment.
+///
+/// Whole for a pane on this machine. For one on another machine it starts [`Self::empty`] and is
+/// filled from the newest row back, as pages arrive.
 #[derive(Clone, Debug)]
-pub(crate) struct FrozenHistory {
+pub struct FrozenHistory {
     rows: u16,
     cols: u16,
     total_rows: u64,
-    /// The parser's own screen, which still reaches back `recent_rows`.
-    screen: vt100::Screen,
-    recent_rows: usize,
-    /// Scrollback and then the live rows, oldest first.
-    lines: Vec<HistoryLine>,
+    /// The parser's own screen, and how many rows back it still reaches.
+    recent: Option<(vt100::Screen, usize)>,
+    /// The newest of scrollback and then the live rows, oldest first.
+    lines: VecDeque<HistoryLine>,
 }
 
 impl FrozenHistory {
+    pub(crate) fn empty() -> Self {
+        Self {
+            rows: 0,
+            cols: 0,
+            total_rows: 0,
+            recent: None,
+            lines: VecDeque::new(),
+        }
+    }
+
     pub(crate) fn total_rows(&self) -> u64 {
         self.total_rows
+    }
+
+    /// Scrollback rows held here, of the `total_rows` there are.
+    fn held_rows(&self) -> u64 {
+        (self.lines.len() as u64).saturating_sub(u64::from(self.rows))
+    }
+
+    /// Whether the screen `offset` rows back can be drawn from what has arrived.
+    pub(crate) fn reaches(&self, offset: u64) -> bool {
+        self.rows > 0
+            && self.lines.len() >= usize::from(self.rows)
+            && self.held_rows() >= offset.min(self.total_rows)
     }
 
     /// The screen `offset` rows back from the live edge.
     pub(crate) fn view_at(&self, offset: usize) -> vt100::Screen {
         let offset = offset.min(self.total_rows as usize);
-        if offset <= self.recent_rows {
-            let mut screen = self.screen.clone();
-            screen.set_scrollback(offset);
-            return screen;
+        match &self.recent {
+            Some((screen, reach)) if offset <= *reach => {
+                let mut screen = screen.clone();
+                screen.set_scrollback(offset);
+                screen
+            }
+            _ => self.redraw_at(offset),
         }
-        self.redraw_at(offset)
     }
 
     /// That screen as a snapshot a client can draw.
@@ -801,18 +831,95 @@ impl FrozenHistory {
     /// which is a field write, rather than cloning the screen.
     pub(crate) fn viewport(&mut self, offset: u64) -> Vec<u8> {
         let offset = offset.min(self.total_rows) as usize;
-        let snapshot = if offset <= self.recent_rows {
-            self.screen.set_scrollback(offset);
-            snapshot_payload(&self.screen)
-        } else {
-            snapshot_payload(&self.redraw_at(offset))
+        let snapshot = match &mut self.recent {
+            Some((screen, reach)) if offset <= *reach => {
+                screen.set_scrollback(offset);
+                snapshot_payload(screen)
+            }
+            _ => snapshot_payload(&self.redraw_at(offset)),
         };
         snapshot.map(|bytes| bytes.to_vec()).unwrap_or_default()
     }
 
     fn redraw_at(&self, offset: usize) -> vt100::Screen {
-        let start = (self.total_rows as usize).saturating_sub(offset);
-        redraw(self.lines.iter().skip(start), self.rows, self.cols)
+        let start = (self.held_rows() as usize).saturating_sub(offset);
+        redraw(
+            self.lines.iter().skip(start),
+            self.rows.max(1),
+            self.cols.max(1),
+        )
+    }
+
+    /// The page of rows that ends `sent` rows before the newest, in about `max_bytes`.
+    ///
+    /// Always at least one row while there are any, so that a long one cannot stop the rest.
+    pub(crate) fn page(&self, pane_id: &[u8], sent: usize, max_bytes: usize) -> HistoryPage {
+        let end = self.lines.len().saturating_sub(sent);
+        let mut bytes = 0;
+        let mut rows = Vec::new();
+        for line in self.lines.range(..end).rev() {
+            bytes += line.bytes.len() + HISTORY_ROW_OVERHEAD;
+            if bytes > max_bytes && !rows.is_empty() {
+                break;
+            }
+            rows.push(HistoryRow {
+                // One that could not be sent at all is blank rather than the end of the history.
+                bytes: if line.bytes.len() <= MAX_SNAPSHOT_BYTES {
+                    line.bytes.clone()
+                } else {
+                    Vec::new()
+                },
+                wrapped: line.wrapped,
+                cols: if line.cols == self.cols {
+                    0
+                } else {
+                    u32::from(line.cols)
+                },
+            });
+        }
+        rows.reverse();
+        HistoryPage {
+            pane_id: pane_id.to_vec(),
+            total_rows: self.total_rows,
+            grid_rows: u32::from(self.rows),
+            grid_cols: u32::from(self.cols),
+            rows,
+        }
+    }
+
+    /// A view drawn from the stored rows even where the parser has them, as a guest draws it.
+    #[cfg(test)]
+    fn redrawn(&mut self, offset: u64) -> Vec<u8> {
+        self.recent = None;
+        self.viewport(offset)
+    }
+
+    /// Scrollback and live rows there are in all, for a host deciding how many to send.
+    pub(crate) fn all_rows(&self) -> u64 {
+        self.total_rows.saturating_add(u64::from(self.rows))
+    }
+
+    /// Add the rows just before the ones already here.
+    pub(crate) fn prepend(&mut self, page: HistoryPage) {
+        if self.rows == 0 {
+            // Both were checked when the page was decoded.
+            self.rows = page.grid_rows.try_into().unwrap_or(u16::MAX);
+            self.cols = page.grid_cols.try_into().unwrap_or(u16::MAX);
+            self.total_rows = page.total_rows;
+        }
+        for row in page.rows.into_iter().rev() {
+            if self.lines.len() as u64 >= self.all_rows() {
+                break;
+            }
+            self.lines.push_front(HistoryLine {
+                bytes: row.bytes,
+                wrapped: row.wrapped,
+                cols: match u16::try_from(row.cols) {
+                    Ok(cols) if cols > 0 => cols,
+                    _ => self.cols,
+                },
+            });
+        }
     }
 }
 
@@ -1667,6 +1774,68 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A guest builds the same history out of pages, and can look at the near end of it before
+    /// the far end has come.
+    #[test]
+    fn a_history_sent_in_pages_reads_like_the_one_it_came_from() {
+        let mut host = HostScreen::new(5, 30).unwrap();
+        for index in 0..400 {
+            let line = format!(
+                "\x1b[3{}mline {index}\x1b[m, which runs on and wraps\r\n",
+                index % 8
+            );
+            host.process_pty(line.as_bytes()).unwrap();
+        }
+        host.resize(5, 24).unwrap();
+        host.process_pty(b"after the resize\r\n\r\nprompt$ ")
+            .unwrap();
+        let mut whole = host.freeze();
+        let mut sent = super::FrozenHistory::empty();
+        assert!(!sent.reaches(0));
+
+        let (mut rows, mut pages) = (0, 0);
+        while rows as u64 != whole.all_rows() {
+            let page = whole.page(b"pane", rows, 2_000);
+            assert!(!page.rows.is_empty());
+            rows += page.rows.len();
+            pages += 1;
+            sent.prepend(page);
+            if pages == 1 {
+                assert!(sent.reaches(10) && !sent.reaches(700));
+                assert_eq!(sent.viewport(10), whole.redrawn(10));
+            }
+        }
+        assert!(pages > 5);
+        assert!(whole.page(b"pane", rows, 2_000).rows.is_empty());
+        for offset in (0..=whole.total_rows()).step_by(7) {
+            assert!(sent.reaches(offset));
+            assert_eq!(sent.viewport(offset), whole.redrawn(offset), "{offset}");
+        }
+    }
+
+    #[test]
+    fn a_host_cannot_send_more_history_than_it_said_it_had() {
+        let mut host = HostScreen::new(2, 10).unwrap();
+        host.process_pty(b"a\r\nb\r\nc\r\nd\r\ne").unwrap();
+        let mut page = host.freeze().page(b"pane", 0, 10_000);
+        assert_eq!((page.total_rows, page.rows.len()), (3, 5));
+        page.total_rows = 1;
+        let mut guest = super::FrozenHistory::empty();
+        guest.prepend(page.clone());
+        guest.prepend(page);
+        assert_eq!(guest.lines.len(), 3);
+    }
+
+    /// There is nothing behind a full-screen program to scroll to, whatever the shell left.
+    #[test]
+    fn a_full_screen_program_has_no_history_to_send() {
+        let mut host = HostScreen::new(2, 10).unwrap();
+        host.process_pty(b"a\r\nb\r\nc\r\nd\x1b[?1049h").unwrap();
+        let history = host.freeze();
+        assert_eq!((history.total_rows(), history.all_rows()), (0, 2));
+        assert_eq!(history.page(b"pane", 0, 10_000).rows.len(), 2);
     }
 
     #[test]

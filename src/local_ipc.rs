@@ -321,7 +321,8 @@ pub struct PaneScreenSnapshot {
     /// drawing this frame after a full erase or alternate-screen exit.
     #[serde(default)]
     pub reset_outer: bool,
-    /// Local-host history metadata. Remote panes publish zeroes.
+    /// How much history a pane on this machine has, and where it ends. For a pane on another
+    /// machine, 1 if there may be any to ask for.
     pub history_len: u64,
     pub history_end: u64,
 }

@@ -598,6 +598,11 @@ impl FrameWriter {
             .map_err(TransportError::Write)
     }
 
+    /// Let everything else on this connection go first.
+    pub fn yield_to_other_streams(&self) {
+        let _ = self.send.set_priority(-1);
+    }
+
     pub fn finish(mut self) -> Result<(), TransportError> {
         self.send.finish().map_err(TransportError::Finish)
     }

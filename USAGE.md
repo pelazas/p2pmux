@@ -368,9 +368,16 @@ prompt does not report mouse, so nothing changes there.
 ## Scrollback
 
 A pane keeps the last 10,000 lines that scrolled off it. Closing the pane drops that history,
-and so does closing its tab. For locally hosted panes, mouse-wheel scrollback is loaded from the host on demand when you first
-scroll up, then cached while you browse it. Starting a scroll freezes a host-authored viewport for
-that browse session, so output can continue at the live edge without changing what is being read.
+and so does closing its tab. Starting a scroll freezes the history for that browse session, so output
+can continue at the live edge without changing what is being read.
+
+A pane on another machine scrolls the same way. Its lines stay on that machine until somebody
+scrolls back, and then come over a page at a time, as far as you scroll and a little further. The
+first notch waits for the network; the ones after it do not. Both machines need a version that can
+do this, and the footer says so when the other one is older.
+
+That means everybody in a session can read back through any pane in it, including lines from before
+they joined.
 
 A resize, a split or a reconnect ends that browse session because a reflow rewrites the grid the
 frozen window was taken against. It does not touch the pane's history. The next notch of the
@@ -378,8 +385,7 @@ wheel starts a fresh browse session over the rows that were always there. A zoom
 program more room does the same, and one that is only a view leaves the browse where it is. Retained
 rows keep the width they were written at, so a pane that got narrower clips them rather than losing them.
 
-Alternate-screen applications have no scrollback to browse at all, and remote-hosted panes return
-an empty scrollback window in this v1 implementation.
+Alternate-screen applications have no scrollback to browse at all.
 
 A pane being browsed shows no cursor: it is not displaying where its program's cursor is, and a
 caret left blinking on a row of history says otherwise. Typing returns the pane to its live edge

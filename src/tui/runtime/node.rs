@@ -12,6 +12,7 @@ use ratatui::layout::Rect;
 
 use crate::{
     agent_detect::{AgentKind, AgentState},
+    browse::PaneHistory,
     layout::{LayoutSnapshot, PaneId, TabId},
     lease::IDLE_AFTER,
     local_ipc::AgentOverlaySnapshotRow,
@@ -20,8 +21,7 @@ use crate::{
     },
     screen::FrozenHistory,
     tui::{
-        AgentOverlayRow, LocalScrollback, NodeLeaseSnapshots, NodeScreenSnapshot,
-        NodeScreenSnapshots, UiIntent,
+        AgentOverlayRow, NodeLeaseSnapshots, NodeScreenSnapshot, NodeScreenSnapshots, UiIntent,
         clock::unix_ms_now,
         geometry::{contains_leaf, visible_leaf_panes},
         member_label,
@@ -189,6 +189,7 @@ impl SharedLayoutRuntime {
                     NodeScreenSnapshot::Remote {
                         sequence: pane.screen.sequence().unwrap_or(1),
                         kitty_keyboard_active: pane.screen.kitty_keyboard_active(),
+                        has_history: pane.serves_history && !pane.screen.alternate_screen(),
                     },
                 );
             }
@@ -361,26 +362,24 @@ impl SharedLayoutRuntime {
             .map(|(_, pending)| pending.command.clone())
     }
 
-    /// What this node can offer for a pane the client wants to scroll back in.
-    ///
-    /// Three answers rather than one `Option`, because the caller has to say
-    /// something to the user and "no window" was being reported as a single
-    /// failure that named every cause it might have had — including two that
-    /// are impossible for the pane in front of them. A brand-new local shell
-    /// has no history for the ordinary reason that nothing has scrolled off it
-    /// yet, and telling that user about remote panes and stale sessions is
-    /// three guesses where the node knows the answer.
-    pub(crate) fn node_local_scrollback(&self, pane_id: PaneId) -> LocalScrollback {
-        let Some(pane) = self.local.get(&pane_id) else {
-            return LocalScrollback::NotOurs;
-        };
-        if pane.screen.screen().alternate_screen() {
-            return LocalScrollback::AlternateScreen;
+    /// What there is to scroll back through in a pane.
+    pub(crate) fn node_history(&self, pane_id: PaneId) -> PaneHistory {
+        if let Some(pane) = self.local.get(&pane_id) {
+            return if pane.screen.screen().alternate_screen() {
+                PaneHistory::ALTERNATE_SCREEN
+            } else if pane.screen.retained_scrollback() == 0 {
+                PaneHistory::EMPTY
+            } else {
+                PaneHistory::Here(Box::new(pane.screen.freeze()))
+            };
         }
-        if pane.screen.retained_scrollback() == 0 {
-            return LocalScrollback::Empty;
+        match self.remote.get(&pane_id) {
+            None => PaneHistory::NOT_CONNECTED,
+            Some(pane) if pane.screen.screen().is_none() => PaneHistory::NOT_CONNECTED,
+            Some(pane) if pane.screen.alternate_screen() => PaneHistory::ALTERNATE_SCREEN,
+            Some(pane) if !pane.serves_history => PaneHistory::TOO_OLD,
+            Some(pane) => PaneHistory::Elsewhere(pane.pane.history_pages()),
         }
-        LocalScrollback::Window(Box::new(pane.screen.freeze()))
     }
 
     /// The text of a selection.
