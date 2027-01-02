@@ -582,9 +582,21 @@ pub fn save_to(path: &Path, name: &str) -> Result<String, ConfigError> {
     Ok(display_name)
 }
 
+fn create_directory(directory: &Path) -> Result<(), ConfigError> {
+    fs::create_dir_all(directory).map_err(|error| {
+        crate::session_store::unusable_directory("config", directory, "XDG_CONFIG_HOME", &error)
+            .into()
+    })
+}
+
+/// Make sure there is a directory to keep this machine's name and identity in.
+pub fn check_usable() -> Result<(), ConfigError> {
+    create_directory(config_path()?.parent().ok_or(ConfigError::MissingHome)?)
+}
+
 fn atomic_write(path: &Path, text: &str) -> Result<(), ConfigError> {
     let parent = path.parent().ok_or(ConfigError::MissingHome)?;
-    fs::create_dir_all(parent)?;
+    create_directory(parent)?;
     let file_name = path.file_name().ok_or(ConfigError::MissingHome)?;
     let temporary = parent.join(format!(
         ".{}.{}.{}",

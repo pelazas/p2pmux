@@ -658,15 +658,69 @@ impl SessionStore {
     }
 
     fn ensure_dirs(&self) -> io::Result<()> {
-        for directory in [&self.sessions_dir, &self.socket_dir] {
-            fs::create_dir_all(directory)?;
-            fs::set_permissions(
-                directory,
-                std::os::unix::fs::PermissionsExt::from_mode(0o700),
-            )?;
+        for (what, directory, variable) in [
+            ("session", &self.sessions_dir, "XDG_STATE_HOME"),
+            ("socket", &self.socket_dir, "XDG_RUNTIME_DIR"),
+        ] {
+            fs::create_dir_all(directory)
+                .and_then(|()| {
+                    fs::set_permissions(
+                        directory,
+                        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+                    )
+                })
+                .map_err(|error| unusable_directory(what, directory, variable, &error))?;
         }
         Ok(())
     }
+
+    /// Whether a session could be started with these directories, before anything is said or
+    /// asked about starting one.
+    pub fn check_usable(&self) -> io::Result<()> {
+        self.ensure_dirs()?;
+        self.check_socket_length()
+    }
+
+    /// A socket's address has a fixed size, and a deep directory does not fit in it.
+    fn check_socket_length(&self) -> io::Result<()> {
+        // `sun_path`, less the NUL that ends it.
+        const LIMIT: usize = if cfg!(target_os = "macos") { 103 } else { 107 };
+        const NAME: usize = "/".len() + 32 + ".sock".len();
+        let length = self.socket_dir.as_os_str().len() + NAME;
+        if length <= LIMIT {
+            return Ok(());
+        }
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "the socket directory {} is too deep: a socket in it would have a {length}-byte \
+                 path, and the limit is {LIMIT}. Set XDG_RUNTIME_DIR to a shorter path.",
+                self.socket_dir.display()
+            ),
+        ))
+    }
+}
+
+/// Name the directory that cannot be used, and the variable that chose it if one did.
+///
+/// Three different directories used to give the same bare `Permission denied` (issue #173).
+pub(crate) fn unusable_directory(
+    what: &str,
+    directory: &Path,
+    variable: &str,
+    error: &io::Error,
+) -> io::Error {
+    let chosen = std::env::var_os(variable)
+        .filter(|base| !base.is_empty() && directory.starts_with(base))
+        .map(|_| format!(" (from {variable})"))
+        .unwrap_or_default();
+    io::Error::new(
+        error.kind(),
+        format!(
+            "cannot use the {what} directory {}{chosen}: {error}",
+            directory.display()
+        ),
+    )
 }
 
 pub fn generate_id() -> io::Result<String> {

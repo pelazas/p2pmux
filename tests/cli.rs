@@ -766,6 +766,57 @@ fn create_rejects_a_bad_session_name_before_the_trust_warning() {
 
 /// Issue #150: two live sessions could share a name, and then `attach`, `kill`
 /// and `rename` all took whichever was listed first.
+/// Issue #173: a directory p2pmux could not use was `Permission denied (os error 13)`, after a
+/// page of trust warning, with nothing about which of three directories it was.
+#[test]
+fn a_directory_that_cannot_be_used_is_named_before_anything_else_is_said() {
+    let home = temporary_cache_home();
+    fs::create_dir_all(&home).expect("home");
+    let blocked = home.join("blocked");
+    fs::write(&blocked, "a file, so nothing can be created under it").expect("file");
+    let deep = home.join("d".repeat(120));
+    let mut cases = vec![("XDG_CONFIG_HOME", &blocked, "config directory")];
+    if !cfg!(target_os = "macos") {
+        cases.push(("XDG_STATE_HOME", &blocked, "session directory"));
+        cases.push(("XDG_RUNTIME_DIR", &blocked, "socket directory"));
+        cases.push(("XDG_RUNTIME_DIR", &deep, "too deep"));
+    }
+    for (variable, value, problem) in cases {
+        for command in [
+            &["join", "p2pmux-v3:x", "--name", "box"][..],
+            &["create", "--name", "box", "--session-name", "s"],
+            &["pair"],
+            &[],
+            &["doctor"],
+        ] {
+            let output = Command::new(env!("CARGO_BIN_EXE_p2pmux"))
+                .args(command)
+                .env("HOME", &home)
+                .env_remove("XDG_STATE_HOME")
+                .env_remove("XDG_CONFIG_HOME")
+                .env_remove("XDG_RUNTIME_DIR")
+                .env(variable, value)
+                .env_remove("P2PMUX_PANE_ID")
+                .env_remove("P2PMUX_SOCK")
+                .output()
+                .expect("p2pmux binary should run");
+            let said = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(said.contains(problem), "{variable} {command:?}: {said}");
+            assert!(said.contains(variable), "{variable} {command:?}: {said}");
+            assert!(
+                said.contains(value.to_str().expect("UTF-8")),
+                "{variable} {command:?}: {said}"
+            );
+            assert!(!said.contains("TRUST WARNING"), "{variable}: {said}");
+        }
+    }
+    fs::remove_dir_all(home).expect("remove home");
+}
+
 #[test]
 fn create_refuses_a_name_a_live_session_already_has() {
     let session = FakeSession::hosted("work");
