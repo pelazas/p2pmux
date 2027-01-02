@@ -260,7 +260,7 @@ arrow never leaves sideways when there is somewhere it should have gone.
   locally by the requester and its cwd is available; otherwise it starts in the p2pmux process cwd.
 - `Ctrl+P`, then `r` / `l` / `d` / `u`: create the new pane right / left / down / up of the
   focused pane. Its local PTY inherits the target pane's cwd under the same conditions.
-- `Ctrl+P`, then `X`: delete the focused pane. Only that pane's host may delete it.
+- `Ctrl+P`, then `x`: delete the focused pane. Only that pane's host may delete it.
 - `Ctrl+P`, then `i`: copy this session's full join ticket to the clipboard, for inviting someone
   on another machine. Coordinator only.
 - `Ctrl+P`, then `k`: lock the focused pane. A locked pane accepts input only from its own host,
@@ -287,10 +287,10 @@ arrow never leaves sideways when there is somewhere it should have gone.
   Purely local, like zoom: no peer sees anything happen. Resizing the window by a column has the
   same effect, which is how people used to find their way out.
 - `Ctrl+P`, then arrows: move focus.
-- `Ctrl+T`, then `N`: create a tab with a local PTY on the requester's machine.
+- `Ctrl+T`, then `n`: create a tab with a local PTY on the requester's machine.
   Its shell inherits the focused pane's cwd when that pane is hosted locally and its cwd is
   available; otherwise it starts in the p2pmux process cwd, the same rule a split follows.
-- `Ctrl+T`, then `X`: delete the current tab only when the requester hosts every pane in it.
+- `Ctrl+T`, then `x`: delete the current tab only when the requester hosts every pane in it.
 - `Ctrl+T`, then `e`: rename the current tab for every admitted member. Enter saves; Esc cancels;
   a blank title restores `Tab #N`.
 - `Ctrl+T`, then left/right: switch tabs.
@@ -298,7 +298,7 @@ arrow never leaves sideways when there is somewhere it should have gone.
 The final pane in a tab must be removed by deleting its tab; the final tab cannot be deleted. When
 a pane shell exits, p2pmux preserves its final screen and marks the pane exited for everyone.
 Exited panes accept no input or control claims; only the pane host can close one with `Ctrl+P`,
-then `X`.
+then `x`.
 
 ## Chrome
 

@@ -95,10 +95,10 @@ const MAN_PAGE_APPENDIX: &str = r#"
 Leave. \fBd\fP detaches this client and leaves the session running; \fBk\fP ends it on this machine. Enter detaches.
 .TP
 .B Ctrl+P
-Pane commands. \fBn\fP splits; \fBr\fP, \fBl\fP, \fBd\fP, and \fBu\fP place the new pane; \fBX\fP closes; \fBz\fP zooms; \fBe\fP renames; \fBk\fP locks.
+Pane commands. \fBn\fP splits; \fBr\fP, \fBl\fP, \fBd\fP, and \fBu\fP place the new pane; \fBx\fP closes; \fBz\fP zooms; \fBe\fP renames; \fBk\fP locks.
 .TP
 .B Ctrl+T
-Tab commands. \fBN\fP opens a tab, \fBX\fP closes it, \fBe\fP renames it, and the left and right arrows switch tabs.
+Tab commands. \fBn\fP opens a tab, \fBx\fP closes it, \fBe\fP renames it, and the left and right arrows switch tabs.
 .TP
 .B Ctrl+O
 Open the inbox.
