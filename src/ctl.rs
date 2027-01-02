@@ -438,8 +438,24 @@ pub fn is_nested_p2pmux(command: &[String]) -> bool {
 
 /// Talk to a live node. Stdout is JSON; errors are sentences.
 pub fn run(socket: &Path, action: CtlAction) -> Result<(), Box<dyn Error>> {
-    transact(socket, action, true)
+    transact(socket, action, &mut |reply| {
+        println!("{}", serde_json::to_string(&reply)?);
+        Ok(())
+    })
 }
+
+/// The agents the node would list, for a caller that is not going to print them.
+pub fn agents(socket: &Path) -> Result<Vec<CtlAgent>, Box<dyn Error>> {
+    let mut agents = Vec::new();
+    transact(socket, CtlAction::Agents, &mut |mut reply| {
+        agents = serde_json::from_value(reply["agents"].take())?;
+        Ok(())
+    })?;
+    Ok(agents)
+}
+
+/// What is done with a node's answer.
+type OnReply<'a> = &'a mut dyn FnMut(serde_json::Value) -> Result<(), Box<dyn Error>>;
 
 /// Deliver `keys` to a pane and print one JSON result for the whole command.
 ///
@@ -460,7 +476,7 @@ pub fn send_all(socket: &Path, pane_id: u64, keys: &[u8]) -> Result<(), Box<dyn 
                 pane_id,
                 keys: chunk.to_vec(),
             },
-            false,
+            &mut |_| Ok(()),
         ) {
             if let Some(partial) = error.downcast_ref::<PartialSend>() {
                 delivered += partial.delivered;
@@ -500,7 +516,7 @@ fn partial_send_message(error: &str, delivered: u64) -> String {
     }
 }
 
-fn transact(socket: &Path, action: CtlAction, announce: bool) -> Result<(), Box<dyn Error>> {
+fn transact(socket: &Path, action: CtlAction, report: OnReply<'_>) -> Result<(), Box<dyn Error>> {
     let stream = UnixStream::connect(socket).map_err(|_| {
         CtlError(String::from(
             "could not reach the session node; is it still running?",
@@ -590,12 +606,6 @@ fn transact(socket: &Path, action: CtlAction, announce: bool) -> Result<(), Box<
     if matches!(action, CtlAction::Send { .. }) {
         reader.get_mut().set_read_timeout(Some(SEND_TIMEOUT))?;
     }
-    let report = |value: serde_json::Value| -> Result<(), Box<dyn Error>> {
-        if announce {
-            println!("{}", serde_json::to_string(&value)?);
-        }
-        Ok(())
-    };
     match receive_json::<CtlToClient>(&mut reader)? {
         Some(CtlToClient::Machines { machines }) => {
             report(serde_json::json!({ "machines": machines }))?;

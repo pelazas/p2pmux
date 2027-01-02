@@ -893,6 +893,76 @@ fn completions_offer_sessions_and_machines() {
     assert!(!unpaired.lines().any(|line| line == "laptop"), "{unpaired}");
 }
 
+/// Issue #216: these took a value from a known set and offered nothing.
+#[test]
+fn completions_offer_config_keys_and_allowed_commands() {
+    let home = temporary_cache_home();
+    let config = home.join(".config/p2pmux");
+    fs::create_dir_all(&config).expect("config dir");
+    fs::write(
+        config.join("pairing.toml"),
+        "accepts_work = true\n\n[work]\nallow = [\"claude\", \"hermes chat\"]\n",
+    )
+    .expect("pairing");
+    for words in [
+        ["p2pmux", "config", "get", ""],
+        ["p2pmux", "config", "set", ""],
+    ] {
+        let keys = complete_with_home(&home, &words, 3);
+        assert!(keys.lines().any(|line| line == "name"), "{words:?}: {keys}");
+    }
+    let denied = complete_with_home(&home, &["p2pmux", "work", "deny", ""], 3);
+    assert!(denied.lines().any(|line| line == "claude"), "{denied}");
+    assert!(
+        denied.lines().any(|line| line.contains("hermes")),
+        "{denied}"
+    );
+    let _ = fs::remove_dir_all(home);
+}
+
+/// Issues #159 and #216: a blank help column, on the flags people mix up most.
+#[test]
+fn every_argument_and_subcommand_says_what_it_is() {
+    fn undescribed(command: &clap::Command, path: &str, found: &mut Vec<String>) {
+        for argument in command.get_arguments() {
+            if !argument.is_hide_set() && argument.get_help().is_none() {
+                found.push(format!("{path} <{}>", argument.get_id()));
+            }
+        }
+        for subcommand in command.get_subcommands() {
+            if subcommand.is_hide_set() {
+                continue;
+            }
+            let path = format!("{path} {}", subcommand.get_name());
+            if subcommand.get_about().is_none() {
+                found.push(path.clone());
+            }
+            undescribed(subcommand, &path, found);
+        }
+    }
+    let mut found = Vec::new();
+    undescribed(&p2pmux::cli::command(), "p2pmux", &mut found);
+    assert!(found.is_empty(), "{found:#?}");
+}
+
+#[test]
+fn an_unset_name_is_said_so_without_being_mistaken_for_one() {
+    let home = temporary_cache_home();
+    let output = Command::new(env!("CARGO_BIN_EXE_p2pmux"))
+        .args(["config", "get", "name"])
+        .env("HOME", &home)
+        .env_remove("XDG_CONFIG_HOME")
+        .output()
+        .expect("p2pmux binary should run");
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("config set name"),
+        "{output:?}"
+    );
+    let _ = fs::remove_dir_all(home);
+}
+
 fn complete_with_home(home: &Path, words: &[&str], index: usize) -> String {
     let mut args = vec!["--"];
     args.extend_from_slice(words);

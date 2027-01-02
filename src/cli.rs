@@ -165,6 +165,7 @@ pub struct Cli {
     // `p2pmux attach -V` is not how anyone asks for a version.
     #[arg(short = 'V', long = "version", action = ArgAction::SetTrue)]
     version: bool,
+    /// Pick one of the sessions running on this machine, and go back to it.
     #[arg(long)]
     resume: bool,
     #[command(subcommand)]
@@ -177,9 +178,11 @@ enum Command {
     Local,
     /// Create a shared session with a reusable join ticket.
     Create {
+        /// Your name, as the other people in the session see it. Kept for next time.
         #[arg(long)]
         name: Option<String>,
-        /// Name this session. Lowercase letters, digits, and '-', at most 48 characters.
+        /// A name for the session, rather than one picked for you. Lowercase letters, digits,
+        /// and '-', at most 48 characters.
         #[arg(long = "session-name")]
         session_name: Option<String>,
     },
@@ -187,6 +190,7 @@ enum Command {
     Join {
         /// The short code from the host's Ctrl+S panel, or the full ticket.
         ticket: String,
+        /// Your name, as the other people in the session see it. Kept for next time.
         #[arg(long)]
         name: Option<String>,
     },
@@ -276,8 +280,10 @@ enum Command {
     },
     /// Gracefully stop a live local session.
     Kill {
+        /// The session's name, as listed by `p2pmux list`.
         #[arg(add = clap_complete::ArgValueCompleter::new(complete_sessions))]
         name: String,
+        /// Do not ask first. Needed when there is no terminal to ask on.
         #[arg(long)]
         yes: bool,
     },
@@ -287,8 +293,10 @@ enum Command {
     /// The tab bar updates with the record, so it does not keep a name
     /// `attach` no longer accepts.
     Rename {
+        /// The session's name now, as listed by `p2pmux list`.
         #[arg(add = clap_complete::ArgValueCompleter::new(complete_sessions))]
         old: String,
+        /// Its new name. Lowercase letters, digits, and '-', at most 48 characters.
         new: String,
     },
     /// Read or write local configuration.
@@ -373,7 +381,10 @@ enum Command {
     /// Print the version and exit. Same answer as `--version`.
     Version,
     /// Print a completion script for `bash`, `zsh`, or `fish`.
-    Completions { shell: CompletionShell },
+    Completions {
+        /// The shell to write it for.
+        shell: CompletionShell,
+    },
     /// Print a manual page. The installer writes it where `man` looks.
     #[command(hide = true)]
     Man,
@@ -425,7 +436,11 @@ enum CtlCommand {
         #[arg(long, value_name = "PATH")]
         file: Option<PathBuf>,
         /// Pane id from `p2pmux ctl agents`.
-        #[arg(value_name = "PANE", allow_hyphen_values = true)]
+        #[arg(
+            value_name = "PANE",
+            allow_hyphen_values = true,
+            add = clap_complete::ArgValueCompleter::new(complete_agent_panes)
+        )]
         pane: String,
         /// Named keys or text. Flags belong before the pane id.
         #[arg(
@@ -438,6 +453,7 @@ enum CtlCommand {
     /// Move this node's focus to an agent that already has a pane.
     Focus {
         /// Pane id from `p2pmux ctl agents`.
+        #[arg(add = clap_complete::ArgValueCompleter::new(complete_agent_panes))]
         agent: String,
     },
     /// Stream needs_you / done / error as JSON lines.
@@ -498,8 +514,21 @@ enum TelemetryCommand {
 
 #[derive(Debug, Subcommand)]
 enum ConfigCommand {
-    Set { key: String, value: String },
-    Get { key: String },
+    /// Change a setting.
+    Set {
+        /// `name`, which is the only one: what the other people in a session see you as.
+        #[arg(add = clap_complete::ArgValueCompleter::new(complete_config_keys))]
+        key: String,
+        /// What to set it to.
+        value: String,
+    },
+    /// Print a setting.
+    Get {
+        /// `name`, which is the only one: what the other people in a session see you as.
+        #[arg(add = clap_complete::ArgValueCompleter::new(complete_config_keys))]
+        key: String,
+    },
+    /// Write a config file with every option in it, commented out, if there is none yet.
     Init,
 }
 
@@ -515,12 +544,17 @@ enum WorkCommand {
     /// Granting anything is itself the consent to accept work, so this turns
     /// that on too rather than leaving you with an allowlist nothing reads.
     Allow {
+        /// The command and its arguments, exactly as they will be run. Omit it for a login shell.
         #[arg(trailing_var_arg = true)]
         command: Vec<String>,
     },
     /// Stop letting them start it. With no command, a login shell.
     Deny {
-        #[arg(trailing_var_arg = true)]
+        /// The command as `p2pmux work` lists it. Omit it for a login shell.
+        #[arg(
+            trailing_var_arg = true,
+            add = clap_complete::ArgValueCompleter::new(complete_allowed_commands)
+        )]
         command: Vec<String>,
     },
     /// Ask on this machine before each remote pane, even an allowed one.
@@ -654,6 +688,36 @@ fn complete_spawn_machines(current: &std::ffi::OsStr) -> Vec<clap_complete::Comp
         names.push(here);
     }
     complete_matching(current, names)
+}
+
+fn complete_config_keys(current: &std::ffi::OsStr) -> Vec<clap_complete::CompletionCandidate> {
+    complete_matching(current, vec![String::from("name")])
+}
+
+fn complete_allowed_commands(current: &std::ffi::OsStr) -> Vec<clap_complete::CompletionCandidate> {
+    let allowed = crate::pairing::load()
+        .map(|pairing| pairing.work.allow)
+        .unwrap_or_default();
+    complete_matching(current, allowed)
+}
+
+/// The panes `p2pmux ctl agents` lists, each with the agent in it, from the session `ctl` talks
+/// to when it is not told which.
+fn complete_agent_panes(current: &std::ffi::OsStr) -> Vec<clap_complete::CompletionCandidate> {
+    let prefix = current.to_string_lossy();
+    resolve_ctl_session(None)
+        .and_then(|session| crate::ctl::agents(&session.socket_path))
+        .unwrap_or_default()
+        .into_iter()
+        // 0 is an agent in no pane, which there is no going to.
+        .filter(|agent| agent.pane_id != 0)
+        .map(|agent| (agent.pane_id.to_string(), agent))
+        .filter(|(pane, _)| pane.starts_with(prefix.as_ref()))
+        .map(|(pane, agent)| {
+            clap_complete::CompletionCandidate::new(pane)
+                .help(Some(format!("{} on {}", agent.kind, agent.host).into()))
+        })
+        .collect()
 }
 
 fn paired_machine_names() -> Vec<String> {
@@ -1061,8 +1125,10 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
                 Ok(())
             }
             ConfigCommand::Get { key } if key == "name" => {
-                if let Some(name) = crate::config::load()? {
-                    println!("{name}");
+                match crate::config::load()? {
+                    Some(name) => println!("{name}"),
+                    // Not on stdout, where a script reads the name.
+                    None => eprintln!("no name is set; `p2pmux config set name <name>` sets one"),
                 }
                 Ok(())
             }
