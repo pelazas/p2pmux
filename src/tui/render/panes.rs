@@ -84,6 +84,16 @@ pub(in crate::tui) fn tab_label(
     let label = if unread { format!("* {label}") } else { label };
     if active { format!(" {label} ") } else { label }
 }
+/// Stands for the tabs off the left of the bar. Issue #171: they were dropped without a word.
+pub(in crate::tui) fn tabs_before_marker(hidden: usize) -> String {
+    format!("‹{hidden} ")
+}
+
+/// Stands for the tabs off the right of the bar.
+pub(in crate::tui) fn tabs_after_marker(hidden: usize) -> String {
+    format!(" {hidden}›")
+}
+
 /// A dot per other member on the tab: a separator space, then one cell each.
 ///
 /// Measured by `tab_label_rects` and drawn by the renderer from this one function, so a
@@ -310,16 +320,7 @@ pub fn render_multi_pane(
     tui: &MultiPaneTui,
     screens: &BTreeMap<PaneId, &vt100::Screen>,
 ) {
-    render_shared_multi_pane(
-        frame,
-        tui,
-        screens,
-        "",
-        None,
-        None,
-        ShareView::default(),
-        None,
-    );
+    render_shared_multi_pane(frame, tui, screens, "", None, None, ShareView::default());
 }
 /// Renders the local attachment footer with its own copy feedback.
 #[allow(clippy::too_many_arguments)]
@@ -331,7 +332,6 @@ pub fn render_multi_pane_with_copy_feedback(
     footer_notice: Option<&str>,
     share: ShareView<'_>,
     local_peer_id: Option<&[u8]>,
-    link: Option<&str>,
 ) {
     let exited_notice = tui
         .snapshot()
@@ -353,7 +353,6 @@ pub fn render_multi_pane_with_copy_feedback(
         copied_lines,
         footer_notice.or(exited_notice),
         share,
-        link,
     );
 }
 #[allow(clippy::too_many_arguments)]
@@ -365,7 +364,6 @@ pub(in crate::tui) fn render_shared_multi_pane(
     copied_lines: Option<usize>,
     footer_notice: Option<&str>,
     share: ShareView<'_>,
-    link: Option<&str>,
 ) {
     let theme = &tui.theme;
     let geometry = tui.geometry(frame.area());
@@ -446,6 +444,25 @@ pub(in crate::tui) fn render_shared_multi_pane(
                     .bg(theme.footer_background),
             )
             .0;
+        // How many tabs are off each end, for a bar with no room for all of them.
+        let shown = tui
+            .snapshot
+            .tabs
+            .iter()
+            .map(|tab| geometry.tab_labels[&tab.tab_id].width > 0)
+            .collect::<Vec<_>>();
+        let hidden_before = shown.iter().position(|shown| *shown).unwrap_or(0);
+        let hidden_after = shown.iter().rev().position(|shown| *shown).unwrap_or(0);
+        let marker = Style::default()
+            .fg(theme.tab_separator)
+            .bg(theme.footer_background);
+        let room = |x: u16| usize::from(geometry.tab_bar.right().saturating_sub(x));
+        if hidden_before > 0 {
+            let text = tabs_before_marker(hidden_before);
+            x = buffer
+                .set_stringn(x, geometry.tab_bar.y, text, room(x), marker)
+                .0;
+        }
         let mut drawn_a_tab = false;
         for (index, tab) in tui.snapshot.tabs.iter().enumerate() {
             // A tab with no room is not drawn, and neither is the separator
@@ -542,30 +559,23 @@ pub(in crate::tui) fn render_shared_multi_pane(
                 .saturating_add(text_width(&label))
                 .saturating_add(presence_width);
         }
+        if hidden_after > 0 {
+            let text = tabs_after_marker(hidden_after);
+            x = buffer
+                .set_stringn(x, geometry.tab_bar.y, text, room(x), marker)
+                .0;
+        }
         // `direct 35ms` / `relayed 120ms ×3`, right-aligned. Lives in the tab bar rather
         // than the footer because the footer is transient -- chords, copy feedback and
         // status notices all take it over -- and connectivity is exactly the fact you
         // want on screen at the moment something else has gone wrong.
-        let badge = match (tui.session_locked, link.filter(|link| !link.is_empty())) {
-            (true, Some(link)) => Some(format!("locked · {link}")),
-            (true, None) => Some(String::from("locked")),
-            (false, link) => link.map(str::to_owned),
-        };
-        if let Some(link) = badge.as_deref() {
-            let width = text_width(link);
+        if let Some(badge) = tui.link_badge() {
+            let width = text_width(&badge);
             let start = geometry.tab_bar.right().saturating_sub(width);
-            // Never overwrite a tab label: if the tabs already reach that far, the tab
-            // names are the more important thing and the badge simply stands down.
+            // The tabs leave room for it, except on a bar that has none left once the
+            // active tab is drawn. The tab you are on is the more important of the two.
             if width > 0 && start > x {
-                buffer.set_stringn(
-                    start,
-                    geometry.tab_bar.y,
-                    link,
-                    usize::from(width),
-                    Style::default()
-                        .fg(theme.tab_separator)
-                        .bg(theme.footer_background),
-                );
+                buffer.set_stringn(start, geometry.tab_bar.y, badge, usize::from(width), marker);
             }
         }
     }
@@ -874,7 +884,6 @@ mod tests {
                     None,
                     Some("layout request 5 rejected"),
                     ShareView::default(),
-                    None,
                 );
             })
             .expect("draw");
@@ -924,7 +933,6 @@ mod tests {
                         code_pending: false,
                         notice: None,
                     },
-                    None,
                 );
             })
             .expect("draw");
@@ -962,7 +970,6 @@ mod tests {
                     Some(3),
                     None,
                     ShareView::default(),
-                    None,
                 );
             })
             .expect("draw");
@@ -2021,6 +2028,94 @@ mod tests {
         let footer = terminal.backend().buffer();
         assert_eq!(footer[(0, 3)].bg, theme.footer_background);
         assert_eq!(footer[(0, 3)].fg, theme.footer_orange);
+    }
+
+    /// Issue #171: tabs with no room were dropped without a word, the link badge with them, and
+    /// two people on one session saw different tab lists.
+    #[test]
+    fn a_full_tab_bar_counts_what_it_hides_and_keeps_the_active_tab_and_the_link() {
+        let tabs = (1..=9)
+            .map(|id| Tab {
+                tab_id: id,
+                root: Node::Leaf { pane_id: id },
+                title: None,
+            })
+            .collect::<Vec<_>>();
+        let panes = (1..=9).map(|id| (id, 2, 2)).collect::<Vec<_>>();
+        let mut tui = MultiPaneTui::new(layout(tabs, &panes)).expect("valid layout");
+        let bar = |tui: &MultiPaneTui, width: u16| {
+            let mut terminal = Terminal::new(TestBackend::new(width, 4)).expect("terminal");
+            terminal
+                .draw(|frame| render_multi_pane(frame, tui, &BTreeMap::new()))
+                .expect("render");
+            let buffer = terminal.backend().buffer().clone();
+            (0..width)
+                .map(|x| buffer[(x, 0)].symbol())
+                .collect::<String>()
+        };
+
+        for (link, width) in [
+            (None, 100),
+            (Some("direct <1ms"), 100),
+            (Some("direct 12ms"), 80),
+            (Some("relayed 120ms ×3"), 70),
+        ] {
+            tui.set_link(link.map(str::to_owned));
+            for active in 1..=9 {
+                tui.set_focus(active, active).expect("focus");
+                let text = bar(&tui, width);
+                let geometry = tui.geometry(Rect::new(0, 0, width, 4));
+                let shown = (1..=9)
+                    .filter(|tab| text.contains(&format!("Tab #{tab}")))
+                    .collect::<Vec<_>>();
+                assert!(shown.contains(&active), "{active} at {width}: {text:?}");
+                let first = shown[0];
+                // The last tab may be there cut short instead of counted.
+                let cut = geometry.tab_labels[&9].width > 0 && !shown.contains(&9);
+                let last = if cut { 9 } else { shown[shown.len() - 1] };
+                assert_eq!(text.contains('‹'), first > 1, "{text:?}");
+                assert_eq!(text.contains('›'), last < 9, "{text:?}");
+                if first > 1 {
+                    assert!(text.contains(&format!("‹{} ", first - 1)), "{text:?}");
+                }
+                if last < 9 {
+                    assert!(text.contains(&format!(" {}›", 9 - last)), "{text:?}");
+                }
+                if let Some(link) = link {
+                    assert!(text.ends_with(link), "{text:?}");
+                }
+                // What is drawn is what a click lands on.
+                for (tab, rect) in &geometry.tab_labels {
+                    let drawn = text
+                        .chars()
+                        .skip(usize::from(rect.x))
+                        .take(usize::from(rect.width))
+                        .collect::<String>();
+                    assert_eq!(
+                        shown.contains(tab),
+                        drawn.trim() == format!("Tab #{tab}"),
+                        "{tab}: {drawn:?} in {text:?}"
+                    );
+                }
+            }
+        }
+
+        // No room for the badge and the active tab both: the tab wins.
+        tui.set_link(Some(String::from("relayed 120ms ×3")));
+        tui.set_focus(5, 5).expect("focus");
+        let text = bar(&tui, 42);
+        assert!(text.contains("Tab #5"), "{text:?}");
+        assert!(!text.contains("relayed"), "{text:?}");
+
+        // Everything fits, so nothing is counted.
+        tui.set_link(Some(String::from("direct <1ms")));
+        let text = bar(&tui, 130);
+        assert!(!text.contains('‹') && !text.contains('›'), "{text:?}");
+        assert!(
+            text.contains("Tab #1") && text.contains("Tab #9"),
+            "{text:?}"
+        );
+        assert!(text.ends_with("direct <1ms"), "{text:?}");
     }
 
     #[test]

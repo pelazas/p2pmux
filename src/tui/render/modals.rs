@@ -600,7 +600,6 @@ mod tests {
                     None,
                     ShareView::default(),
                     None,
-                    None,
                 );
             })
             .expect("draw");
@@ -725,7 +724,6 @@ mod tests {
                         notice: Some("✓ copied join command"),
                     },
                     None,
-                    None,
                 );
             })
             .expect("draw");
@@ -811,7 +809,6 @@ mod tests {
                             notice: None,
                         },
                         None,
-                        None,
                     );
                 })
                 .expect("draw");
@@ -867,7 +864,6 @@ mod tests {
                         notice: None,
                     },
                     None,
-                    None,
                 );
             })
             .expect("draw");
@@ -905,7 +901,6 @@ mod tests {
                         code_pending: false,
                         notice: None,
                     },
-                    None,
                     None,
                 );
             })
@@ -975,7 +970,6 @@ mod tests {
                     None,
                     None,
                     ShareView::default(),
-                    None,
                     None,
                 );
             })
