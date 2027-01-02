@@ -491,9 +491,9 @@ impl SharedLayoutRuntime {
             return None;
         }
         if pane.host_peer_id == self.control.peer_id() {
-            Some("exited — close with Ctrl+P, X")
+            Some("exited — close with Ctrl+P, x")
         } else {
-            Some("exited — input disabled; pane host can close with Ctrl+P, X")
+            Some("exited — input disabled; pane host can close with Ctrl+P, x")
         }
     }
 

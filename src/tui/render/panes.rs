@@ -340,9 +340,9 @@ pub fn render_multi_pane_with_copy_feedback(
         .filter(|pane| pane.exited)
         .map(|pane| {
             if local_peer_id == Some(pane.host_peer_id.as_slice()) {
-                "exited — close with Ctrl+P, X"
+                "exited — close with Ctrl+P, x"
             } else {
-                "exited — input disabled; pane host can close with Ctrl+P, X"
+                "exited — input disabled; pane host can close with Ctrl+P, x"
             }
         });
     render_shared_multi_pane(
