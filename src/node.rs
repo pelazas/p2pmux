@@ -941,6 +941,7 @@ fn run_socket_loop(
                                             client = Some(attached);
                                             // What rang with nobody here is not news now.
                                             let _ = node.runtime.take_bell();
+                                            let _ = node.runtime.take_clipboard();
                                             if tether == Tether::UntilFirstAttach {
                                                 tether = Tether::Detached;
                                             }
@@ -2163,6 +2164,9 @@ fn queue_snapshot(
 #[derive(Default)]
 struct AttachmentPublishState {
     last_bell: Option<Instant>,
+    last_clipboard: Option<Instant>,
+    /// What a program asked to have copied, until the client has been told.
+    clipboard: Option<String>,
     layout: Option<crate::layout::LayoutSnapshot>,
     leases: Option<Vec<PaneLeaseSnapshot>>,
     rosters: Option<Vec<AgentOverlaySnapshotRow>>,
@@ -2195,6 +2199,16 @@ impl AttachmentPublishState {
         const BETWEEN_BELLS: Duration = Duration::from_millis(250);
         self.last_bell
             .is_none_or(|last| now.duration_since(last) >= BETWEEN_BELLS)
+    }
+
+    /// The same for one that copies without stopping. The client may start a program for each, so
+    /// one that comes too soon waits, and only the last one to come is kept.
+    fn clipboard_due(&self, now: Instant) -> bool {
+        const BETWEEN_COPIES: Duration = Duration::from_millis(250);
+        self.clipboard.is_some()
+            && self
+                .last_clipboard
+                .is_none_or(|last| now.duration_since(last) >= BETWEEN_COPIES)
     }
 
     fn arm_target_urgency(&mut self, pane_id: u64, now: Instant) {
@@ -2387,11 +2401,29 @@ fn queue_updates(
                 screens: Vec::new(),
                 perf_id: None,
                 bell: true,
+                clipboard: None,
             },
         )? {
             return Ok(published);
         }
         publish.last_bell = Some(now);
+        published = true;
+    }
+    if let Some(text) = node.runtime.take_clipboard() {
+        publish.clipboard = Some(text);
+    }
+    if publish.clipboard_due(now) {
+        let message = NodeMessage::Screens {
+            screens: Vec::new(),
+            perf_id: None,
+            bell: false,
+            clipboard: publish.clipboard.clone(),
+        };
+        if !queue_update(writer, publish, message)? {
+            return Ok(published);
+        }
+        publish.clipboard = None;
+        publish.last_clipboard = Some(now);
         published = true;
     }
     let frames = pane_screen_updates(screens, &publish.screen_sequences, |pane_id| {
@@ -2414,6 +2446,7 @@ fn queue_updates(
             screens: frames.clone(),
             perf_id,
             bell: false,
+            clipboard: None,
         },
     )? {
         return Ok(published);
@@ -3170,6 +3203,7 @@ mod tests {
                     screens: vec![],
                     perf_id: None,
                     bell: false,
+                    clipboard: None,
                 },
                 false,
             ),

@@ -33,6 +33,8 @@ No protocol change: the wire pin stays 12.
 
 - A tab bar with too many tabs counts the hidden ones and keeps the link badge (#171).
 - A bell in a pane on this machine rings your terminal (#167).
+- A program in a pane on this machine can copy to your clipboard with OSC 52, if you set
+  `program_clipboard = true` under `[ui]` (#167).
 - The wheel scrolls back in a pane that is still printing, and a copy made there is of the lines on
   screen. The wheel did nothing until the output stopped, and the copy held newer lines.
 - Lines far back in a pane's history keep their own colours and no longer spill over the next line

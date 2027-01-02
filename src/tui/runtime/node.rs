@@ -148,6 +148,16 @@ impl SharedLayoutRuntime {
             > 0
     }
 
+    /// What a program in a pane on this machine last asked to have on the clipboard, in base64.
+    ///
+    /// Only these panes, like the bell: somebody else's program has no business with it.
+    pub(crate) fn take_clipboard(&mut self) -> Option<String> {
+        self.local
+            .values_mut()
+            .filter_map(|pane| pane.screen.take_clipboard())
+            .last()
+    }
+
     /// A complete node-owned view for a newly attached local renderer.
     pub(crate) fn node_snapshot(
         &self,
