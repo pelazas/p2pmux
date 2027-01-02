@@ -22,7 +22,7 @@ use iroh::{
 use prost::Message as _;
 use tokio::{
     sync::{broadcast, mpsc, watch},
-    time::{interval, timeout},
+    time::timeout,
 };
 
 use crate::{
@@ -5242,6 +5242,18 @@ async fn serve_direct_pane_streams(
 /// directions, was several UDP packets a second from a pane sitting at a prompt.
 const SCREEN_RESYNC_INTERVAL: Duration = Duration::from_secs(5);
 
+/// The longest a screen that is not changing goes without being sent again.
+const SCREEN_RESYNC_LONGEST: Duration = Duration::from_secs(60);
+
+/// How long to wait before sending an unchanged screen again, having waited `last`.
+///
+/// Longer each time. A resync repairs what the last change left wrong, so the ones that follow
+/// say the same thing once more, and a full screen every five seconds was most of what an idle
+/// session sent (issue #214).
+fn next_resync(last: Duration) -> Duration {
+    last.saturating_mul(2).min(SCREEN_RESYNC_LONGEST)
+}
+
 async fn screen_writer_task(
     mut writer: crate::transport::FrameWriter,
     mut screen_rx: watch::Receiver<ScreenFrame>,
@@ -5251,12 +5263,17 @@ async fn screen_writer_task(
     let initial = screen_rx.borrow().clone();
     write_snapshot(&mut writer, &pane_id, &host_peer_id, &initial).await?;
     let mut last_sent_sequence = initial.sequence;
-    let mut heartbeat = interval(SCREEN_RESYNC_INTERVAL);
-    heartbeat.tick().await;
+    let mut wait = SCREEN_RESYNC_INTERVAL;
+    let resync = tokio::time::sleep(wait);
+    tokio::pin!(resync);
     loop {
         tokio::select! {
             changed = screen_rx.changed() => {
                 changed.map_err(|_| SessionError::PeerTask)?;
+                if wait != SCREEN_RESYNC_INTERVAL {
+                    wait = SCREEN_RESYNC_INTERVAL;
+                    resync.as_mut().reset(tokio::time::Instant::now() + wait);
+                }
                 let frame = screen_rx.borrow_and_update().clone();
                 if screen_send_plan(last_sent_sequence, &frame, false) == ScreenSendPlan::Snapshot {
                     write_snapshot(&mut writer, &pane_id, &host_peer_id, &frame).await?;
@@ -5276,7 +5293,9 @@ async fn screen_writer_task(
                 }
                 last_sent_sequence = frame.sequence;
             }
-            _ = heartbeat.tick() => {
+            () = &mut resync => {
+                wait = next_resync(wait);
+                resync.as_mut().reset(tokio::time::Instant::now() + wait);
                 let frame = screen_rx.borrow().clone();
                 if screen_send_plan(last_sent_sequence, &frame, true) == ScreenSendPlan::Snapshot {
                     write_snapshot(&mut writer, &pane_id, &host_peer_id, &frame).await?;
@@ -6014,6 +6033,17 @@ mod control_queue_tests {
             );
         }
         assert_eq!(queue.lock().expect("queue").len(), 16);
+    }
+
+    /// Issue #214: an idle pane was sent whole every five seconds for as long as it was idle.
+    #[test]
+    fn an_idle_screen_is_resent_less_and_less_often() {
+        let mut waits = vec![super::SCREEN_RESYNC_INTERVAL];
+        while waits.len() < 7 {
+            waits.push(super::next_resync(waits[waits.len() - 1]));
+        }
+        let seconds = waits.iter().map(Duration::as_secs).collect::<Vec<_>>();
+        assert_eq!(seconds, [5, 10, 20, 40, 60, 60, 60]);
     }
 
     #[test]
