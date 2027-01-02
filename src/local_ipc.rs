@@ -163,6 +163,10 @@ pub enum NodeMessage {
         screens: Vec<PaneScreenSnapshot>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         perf_id: Option<u64>,
+        /// A program in a pane on this machine rang the terminal's bell. A field here rather than
+        /// a message of its own, which a client from before it would not have understood.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        bell: bool,
     },
     /// A frozen, render-ready host viewport.  This deliberately uses the normal screen codec:
     /// history is never replayed through a second client-side VT parser.

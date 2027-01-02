@@ -873,6 +873,9 @@ config block that tuned it is gone with it. A hook-reported completion is alread
 overlay and the unread mark, and an agent that should make a noise can do it from its own `Stop`
 hook, where it knows it has actually finished.
 
+A program that rings the terminal's bell in a pane on this machine rings the terminal you are looking
+at it from, whichever pane you are in. The bell of a pane on somebody else's machine stays there.
+
 ### Updates
 
 p2pmux checks once a day whether a newer release exists, and says so on its own line at the bottom

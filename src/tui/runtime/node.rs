@@ -136,6 +136,17 @@ impl SharedLayoutRuntime {
         Ok(())
     }
 
+    /// Whether a program in a pane on this machine rang the bell since this was last asked.
+    ///
+    /// Every pane is asked, so that none is left to ring later. Only these panes: the bell of a pane on another machine is not sent here.
+    pub(crate) fn take_bell(&mut self) -> bool {
+        self.local
+            .values_mut()
+            .filter_map(|pane| (pane.screen.take_bell_count() > 0).then_some(()))
+            .count()
+            > 0
+    }
+
     /// A complete node-owned view for a newly attached local renderer.
     pub(crate) fn node_snapshot(
         &self,

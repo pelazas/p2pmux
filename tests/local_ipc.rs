@@ -172,6 +172,7 @@ fn incremental_node_messages_round_trip_without_unchanged_screens() {
                 },
             ],
             perf_id: None,
+            bell: true,
         },
         NodeMessage::Layout {
             layout: Box::new(layout),
