@@ -100,13 +100,14 @@ impl Fixture {
             .unwrap();
         let mut fixture = Self { root, socket, node };
         let deadline = Instant::now() + READY_TIMEOUT;
+        // Often, so that a test acts on the socket as soon as anybody could.
         while !fixture.socket.exists() {
             assert!(
                 fixture.node.try_wait().unwrap().is_none(),
                 "node exited before binding its socket"
             );
             assert!(Instant::now() < deadline, "node never bound its socket");
-            std::thread::sleep(Duration::from_millis(20));
+            std::thread::sleep(Duration::from_millis(1));
         }
         fixture
     }
