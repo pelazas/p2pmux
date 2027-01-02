@@ -1,5 +1,10 @@
 #![forbid(unsafe_code)]
 
+// First, because its macros reach only the modules after it.
+#[cfg(not(test))]
+#[macro_use]
+mod output;
+
 pub mod agent_detect;
 pub mod agent_notify;
 pub mod agent_setup;
