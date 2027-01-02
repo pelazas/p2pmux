@@ -685,6 +685,15 @@ fn complete_matching(
 /// through. Only with neither — cron, a script, `ssh` without `-t` — does
 /// setup fail, and it fails with a bare `No such device or address`. Name the
 /// command and the way out instead.
+/// Refuse a command that is about to start or join a session when it could not keep one.
+///
+/// Before the trust warning and the telemetry question, which are about something that will
+/// not happen.
+fn require_usable_directories() -> Result<(), Box<dyn Error>> {
+    crate::session_store::SessionStore::for_current_user()?.check_usable()?;
+    Ok(crate::config::check_usable()?)
+}
+
 fn require_terminal(command: &str) -> Result<(), Box<dyn Error>> {
     let controlling_terminal = || {
         std::fs::OpenOptions::new()
@@ -975,6 +984,12 @@ pub async fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
         return result;
     }
     refuse_nested_session(&cli)?;
+    if matches!(
+        cli.command,
+        None | Some(Command::Create { .. } | Command::Join { .. } | Command::Pair { .. })
+    ) {
+        require_usable_directories()?;
+    }
     // Before anything opens the alternate screen, so the question is never
     // competing with a TUI for the same rows, and after the commands above --
     // `notify` fires on every agent tool call and must stay a socket write and

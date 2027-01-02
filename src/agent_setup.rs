@@ -764,6 +764,13 @@ pub fn doctor() -> Result<(), Box<dyn Error>> {
             }
         }
     }
+    let sessions = crate::session_store::SessionStore::for_current_user()
+        .and_then(|store| store.check_usable())
+        .map_err(|error| error.to_string());
+    let config = crate::config::check_usable().map_err(|error| error.to_string());
+    for problem in [sessions, config].into_iter().filter_map(Result::err) {
+        println!("\nproblem   {problem}");
+    }
     // Not just whether one is on PATH, but which one: a machine can hold p2pmux
     // from two install channels, and the one that runs is whichever comes first
     // — routinely the older. Nothing else on this machine will ever say so.
