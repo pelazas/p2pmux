@@ -1,4 +1,4 @@
-use std::process::ExitCode;
+use std::{io::Write, process::ExitCode};
 
 fn main() -> ExitCode {
     // Rust ignores SIGPIPE, so a reader that exits early (`| head`, `grep -q`)
@@ -25,7 +25,8 @@ fn main() -> ExitCode {
     // Rust internals like `Custom { kind: TimedOut, error: "..." }` instead of the
     // message the error actually carries. Print Display and pick the exit code here.
     if let Err(error) = result {
-        eprintln!("Error: {error}");
+        // Not `eprintln!`, which panics when stderr cannot be written to.
+        let _ = writeln!(std::io::stderr(), "Error: {error}");
         return ExitCode::FAILURE;
     }
     // Here rather than inside the client, because here is the one place every

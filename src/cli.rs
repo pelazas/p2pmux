@@ -611,7 +611,10 @@ pub fn parse() -> Cli {
 }
 
 fn exit_clap(error: clap::Error) -> ! {
-    if let Err(write) = error.print() {
+    // A usage error is still a usage error when nobody can be told about it.
+    if let Err(write) = error.print()
+        && !error.use_stderr()
+    {
         eprintln!("Error: {write}");
         std::process::exit(1);
     }

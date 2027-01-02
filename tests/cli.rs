@@ -946,6 +946,59 @@ fn help_fails_when_stdout_cannot_take_it() {
     }
 }
 
+/// Issue #213: only `--help` survived this. Everything else panicked and exited 101.
+#[test]
+fn no_command_panics_when_its_output_cannot_be_written() {
+    if !Path::new("/dev/full").exists() {
+        return;
+    }
+    let full = || {
+        fs::File::options()
+            .write(true)
+            .open("/dev/full")
+            .expect("/dev/full")
+    };
+    let home = temporary_cache_home();
+    let run = |args: &[&str], stdout: Stdio, stderr: Stdio| {
+        Command::new(env!("CARGO_BIN_EXE_p2pmux"))
+            .args(args)
+            .stdout(stdout)
+            .stderr(stderr)
+            .env("HOME", &home)
+            .env_remove("XDG_STATE_HOME")
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("P2PMUX_PANE_ID")
+            .env_remove("P2PMUX_SOCK")
+            .output()
+            .expect("p2pmux binary should run")
+    };
+    for args in [
+        &["--version"][..],
+        &["version"],
+        &["list"],
+        &["machines"],
+        &["doctor"],
+        &["telemetry", "show"],
+        &["work"],
+    ] {
+        let output = run(args, Stdio::from(full()), Stdio::piped());
+        assert_eq!(output.status.code(), Some(1), "{args:?} {output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("Error: No space left on device"),
+            "{args:?}: {stderr}"
+        );
+    }
+    for (args, code) in [
+        (&["bogus"][..], 2),
+        (&["ctl", "--session", "nosuch", "agents"], 1),
+    ] {
+        let output = run(args, Stdio::piped(), Stdio::from(full()));
+        assert_eq!(output.status.code(), Some(code), "{args:?} {output:?}");
+    }
+    let _ = fs::remove_dir_all(home);
+}
+
 #[test]
 fn version_help_is_user_facing_and_not_on_every_command() {
     let top = run(&["--help"]);
