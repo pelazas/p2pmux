@@ -1624,10 +1624,7 @@ async fn join_or_invite(args: JoinOrInvite) -> Result<(), Box<dyn Error>> {
         if crate::pairing::EnrolInvite::decode(&code).is_ok() {
             return enroll_with_token(&code, args.name.as_deref(), accepts_work).await;
         }
-        if let Some(name) = args.name.as_deref() {
-            crate::config::save(name)?;
-        }
-        return pair_with_code(&code, accepts_work).await;
+        return pair_with_code(&code, args.name.as_deref(), accepts_work).await;
     }
     if args.token {
         return print_enrolment_token();
@@ -1665,14 +1662,41 @@ async fn mint_pairing_code(ticket: &str, fleet_key: &crate::fleet::FleetKey) -> 
     Some(code)
 }
 
+/// What is wrong with the shape of what was given to `p2pmux pair`, in the words of the command
+/// that printed it. Somebody pairing was never shown a Ctrl+S panel.
+fn pairing_code_problem(code: &str) -> Option<&'static str> {
+    if code.trim().starts_with(crate::pairing::ENROL_PREFIX) {
+        return Some(
+            "this enrolment token is incomplete or damaged; copy the whole line \
+             `p2pmux pair --token` printed",
+        );
+    }
+    (!looks_like_ticket(code) && JoinCode::parse(code).is_err()).then_some(
+        "that is not a pairing code; run `p2pmux pair` on the other machine for a fresh one",
+    )
+}
+
 /// `p2pmux pair <code>`: join the machine that printed it, permanently.
-async fn pair_with_code(code: &str, accepts_work: bool) -> Result<(), Box<dyn Error>> {
+///
+/// Nothing is written, and nothing is warned about, until the code has turned out to name a
+/// machine: a typo used to rename this one and then fail.
+async fn pair_with_code(
+    code: &str,
+    name: Option<&str>,
+    accepts_work: bool,
+) -> Result<(), Box<dyn Error>> {
+    if let Some(problem) = pairing_code_problem(code) {
+        return Err(CliError(problem).into());
+    }
+    let ticket = resolve_join_ticket(code).await?;
+    if let Some(name) = name {
+        crate::config::save(name)?;
+    }
     {
         let mut stdout = io::stdout().lock();
         writeln!(stdout, "{TRUST_WARNING}\n")?;
         stdout.flush()?;
     }
-    let ticket = resolve_join_ticket(code).await?;
     let ticket_text = ticket.to_string();
     // The other half of what that code names, when the machine that printed it
     // had one to give. A pairing that gets no address still pairs.
