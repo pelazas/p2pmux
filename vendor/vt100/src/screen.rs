@@ -7,6 +7,8 @@ const MODE_HIDE_CURSOR: u8 = 0b0000_0100;
 const MODE_ALTERNATE_SCREEN: u8 = 0b0000_1000;
 const MODE_BRACKETED_PASTE: u8 = 0b0001_0000;
 const MODE_FOCUS_EVENT: u8 = 0b0010_0000;
+/// Kept as the exception, because alternate scroll is on until a program turns it off.
+const MODE_NO_ALTERNATE_SCROLL: u8 = 0b0100_0000;
 
 /// The xterm mouse handling mode currently in use.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Default)]
@@ -375,6 +377,7 @@ impl Screen {
         crate::term::ApplicationCursor::new(self.mode(MODE_APPLICATION_CURSOR)).write_buf(contents);
         crate::term::BracketedPaste::new(self.mode(MODE_BRACKETED_PASTE)).write_buf(contents);
         write_focus_event_mode(contents, self.mode(MODE_FOCUS_EVENT));
+        write_alternate_scroll_mode(contents, self.alternate_scroll());
         crate::term::MouseProtocolMode::new(self.mouse_protocol_mode, MouseProtocolMode::None)
             .write_buf(contents);
         crate::term::MouseProtocolEncoding::new(
@@ -408,6 +411,9 @@ impl Screen {
         }
         if self.mode(MODE_FOCUS_EVENT) != prev.mode(MODE_FOCUS_EVENT) {
             write_focus_event_mode(contents, self.mode(MODE_FOCUS_EVENT));
+        }
+        if self.alternate_scroll() != prev.alternate_scroll() {
+            write_alternate_scroll_mode(contents, self.alternate_scroll());
         }
         crate::term::MouseProtocolMode::new(self.mouse_protocol_mode, prev.mouse_protocol_mode)
             .write_buf(contents);
@@ -546,6 +552,13 @@ impl Screen {
     #[must_use]
     pub fn focus_event_mode(&self) -> bool {
         self.mode(MODE_FOCUS_EVENT)
+    }
+
+    /// Whether the wheel may be turned into arrow keys on the alternate screen
+    /// (`DECSET 1007`). On until the application turns it off.
+    #[must_use]
+    pub fn alternate_scroll(&self) -> bool {
+        !self.mode(MODE_NO_ALTERNATE_SCROLL)
     }
 
     /// Returns the currently active [`MouseProtocolMode`].
@@ -1129,6 +1142,7 @@ impl Screen {
                 }
                 [2004] => self.set_mode(MODE_BRACKETED_PASTE),
                 [1004] => self.set_mode(MODE_FOCUS_EVENT),
+                [1007] => self.clear_mode(MODE_NO_ALTERNATE_SCROLL),
                 _ => unhandled(self),
             }
         }
@@ -1166,6 +1180,7 @@ impl Screen {
                 }
                 [2004] => self.clear_mode(MODE_BRACKETED_PASTE),
                 [1004] => self.clear_mode(MODE_FOCUS_EVENT),
+                [1007] => self.set_mode(MODE_NO_ALTERNATE_SCROLL),
                 _ => unhandled(self),
             }
         }
@@ -1351,6 +1366,14 @@ fn write_focus_event_mode(contents: &mut Vec<u8>, enabled: bool) {
     } else {
         contents.extend_from_slice(b"\x1b[?1004l");
     }
+}
+
+fn write_alternate_scroll_mode(contents: &mut Vec<u8>, enabled: bool) {
+    contents.extend_from_slice(if enabled {
+        b"\x1b[?1007h"
+    } else {
+        b"\x1b[?1007l"
+    });
 }
 
 fn u16_to_u8(i: u16) -> Option<u8> {
