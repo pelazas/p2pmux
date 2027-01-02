@@ -34,12 +34,16 @@ use crate::{
     tui::{
         AGENT_OVERLAY_ANIMATION_INTERVAL, AgentOverlayRow, ChordMode, KeyHandling, MultiPaneTui,
         PaneBackend, PaneMouseProtocol, PaneViewState, QuitAction, ShareView,
-        alternate_scroll_bytes, clear_before_first_frame, copy_selection_to_clipboard,
-        keep_attributes_through_no_color, render_multi_pane_with_copy_feedback, resize_recheck_due,
-        share_copy_result, stale_node_size,
+        alternate_scroll_bytes, clear_before_first_frame, copy_base64_to_clipboard,
+        copy_selection_to_clipboard, keep_attributes_through_no_color,
+        render_multi_pane_with_copy_feedback, resize_recheck_due, share_copy_result,
+        stale_node_size,
     },
 };
 
+/// Said once when a program in a pane wants the clipboard and the setting is off.
+const PROGRAM_CLIPBOARD_OFF: &str =
+    "a program tried to copy: program_clipboard is off in config.toml";
 const IPC_BATCH_PER_WAKE: usize = 32;
 const DETACH_ACK_TIMEOUT: Duration = Duration::from_millis(500);
 /// How long the client sleeps when nothing on screen is moving. Keys still
@@ -451,6 +455,8 @@ pub fn run_on(
     let mut reset_outer_pending = false;
     let mut copied_lines = None;
     let mut footer_notice = None;
+    // Once is enough: some programs copy every selection.
+    let mut told_about_clipboard = false;
     let mut link: Option<String> = None;
     let mut dirty = false;
     let mut node_ended = false;
@@ -629,11 +635,32 @@ pub fn run_on(
                         screens: next_screens,
                         perf_id,
                         bell,
+                        clipboard,
                     } => {
                         if bell {
                             let mut stdout = io::stdout();
                             stdout.write_all(b"\x07")?;
                             stdout.flush()?;
+                        }
+                        if let Some(data) = clipboard {
+                            if ui.program_clipboard {
+                                match copy_base64_to_clipboard(&data) {
+                                    Some(Ok(lines)) => {
+                                        copied_lines = Some(lines);
+                                        footer_notice = None;
+                                    }
+                                    Some(Err(error)) => {
+                                        copied_lines = None;
+                                        footer_notice =
+                                            Some(format!("clipboard copy failed: {error}"));
+                                    }
+                                    None => {}
+                                }
+                            } else if !told_about_clipboard {
+                                told_about_clipboard = true;
+                                copied_lines = None;
+                                footer_notice = Some(PROGRAM_CLIPBOARD_OFF.into());
+                            }
                         }
                         let view = tui.as_mut().ok_or_else(|| {
                             io::Error::other("screens received before attachment snapshot")

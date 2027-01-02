@@ -112,6 +112,27 @@ pub(crate) fn copy_selection_to_clipboard(text: &str) -> io::Result<usize> {
     Ok(copied_line_count(text))
 }
 
+/// Put what a program in a pane asked for on the clipboard. `None` if it was not text.
+pub(crate) fn copy_base64_to_clipboard(data: &str) -> Option<io::Result<usize>> {
+    decode_clipboard(data).map(|text| copy_selection_to_clipboard(&text))
+}
+
+fn decode_clipboard(data: &str) -> Option<String> {
+    use base64::{
+        Engine as _,
+        alphabet::STANDARD,
+        engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig},
+    };
+
+    // Some programs leave the padding out.
+    let config =
+        GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent);
+    let bytes = GeneralPurpose::new(&STANDARD, config).decode(data).ok()?;
+    String::from_utf8(bytes)
+        .ok()
+        .filter(|text| !text.is_empty())
+}
+
 /// Hand text to whatever owns the clipboard on this machine.
 ///
 /// macOS has one answer and it is always installed. Linux has three, none of
@@ -194,6 +215,17 @@ mod tests {
     };
 
     use super::selection_text;
+
+    #[test]
+    fn what_a_program_copies_is_read_with_or_without_padding() {
+        let decode = super::decode_clipboard;
+        assert_eq!(decode("aGk=").as_deref(), Some("hi"));
+        assert_eq!(decode("aGk").as_deref(), Some("hi"));
+        assert_eq!(decode("w6kKYg==").as_deref(), Some("é\nb"));
+        for not_text in ["/w==", "", "=", "a"] {
+            assert_eq!(decode(not_text), None, "{not_text:?}");
+        }
+    }
 
     fn point(scrollback: usize, row: u16, col: u16) -> SelectionPoint {
         SelectionPoint {

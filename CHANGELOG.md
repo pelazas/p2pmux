@@ -33,6 +33,8 @@ No protocol change: the wire pin stays 12.
 
 - A tab bar with too many tabs counts the hidden ones and keeps the link badge (#171).
 - A bell in a pane on this machine rings your terminal (#167).
+- A program in a pane on this machine can copy to your clipboard with OSC 52, if you set
+  `program_clipboard = true` under `[ui]` (#167).
 - Panes on another machine scroll back, and can be copied from, like your own (#185). Both machines
   need this version. Anybody in a session can now read a pane's whole history, including lines from
   before they joined.
