@@ -7,12 +7,52 @@ Newest first. Versions are the tags on [Releases](https://github.com/pelazas/p2p
 **v0.1.8 through v0.1.18 share sessions.** The wire protocol has not moved since v0.1.8, so a peer
 on any of the eleven can join the others. v0.1.7 and older cannot join any of them: that pin moved in
 v0.1.8 — a machine now tells the session it has joined a fleet, and a joining machine can present an
-enrolment token — and a peer on the wrong side of it is refused rather than half-joining. From
-v0.1.10 that refusal says so in as many words, naming both protocol numbers and which machine is the
-old one; older peers still report it as a host they could not reach.
+enrolment token — and a peer on the wrong side of it is refused rather than half-joining. After
+v0.1.18 that refusal is named on both machines. A v0.1.18 or older guest still reports it as a host it
+could not reach.
 
 ## Unreleased
 
+No protocol change: the wire pin stays 12.
+
+**Sessions**
+
+- A guest that loses its network keeps its panes, with everything running in them, and gets them
+  back when it returns within the grace period (#152).
+- After a takeover, a machine left on its own can edit the layout again (#179).
+- A program that stops reading its input no longer freezes every other pane (#224).
+- A peer that has stopped answering is shown as `no reply 9s`, and its panes as not responding,
+  instead of a live link for another half minute (#154).
+- Joining works in the first seconds of a session (#166).
+- A session that ends without being asked to says why: the signal, or the crash. It no longer quotes
+  an unrelated log line, and p2pmux exits with status 1 (#168).
+- Two versions that cannot share a session are told so on both sides (#174).
+- An idle session sends less: a screen that is not changing is resent less and less often (#214).
+
+**Panes and tabs**
+
+- A tab bar with too many tabs counts the hidden ones and keeps the link badge (#171).
+- A bell in a pane on this machine rings your terminal (#167).
+- A program that turns off arrow keys from the wheel stops getting them (#215).
+- Panes set `COLORTERM=truecolor` (#176).
+
+**Sharing and machines**
+
+- While the short code is on its way, the share panel says so instead of reporting an outage, and
+  `p2pmux code` waits for it (#151).
+- A mistyped pairing code no longer renames the machine (#155).
+- `p2pmux machines` prints whole names, and `p2pmux unpair` accepts them (#156).
+- The inbox marks the picked machine in narrow windows too (#147).
+
+**Command line**
+
+- A command whose output cannot be written reports the error and exits 1 instead of crashing (#213).
+- A directory p2pmux cannot use is named, with the variable it came from, before anything else is
+  printed. `p2pmux doctor` checks for it (#173).
+- `p2pmux ctl send` accepts any bytes, and says which pane exited or is not reading (#224).
+- Every option is described in `--help`, and more of them complete (#159, #216).
+- `TERM=dumb` is refused instead of being sent a full-screen interface (#176).
+- The guide and the man page name the right keys for closing panes and tabs (#158).
 - A signal that arrives while p2pmux is still starting no longer leaves the terminal broken.
 
 ## v0.1.18 — 2027-01-01
