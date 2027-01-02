@@ -681,13 +681,6 @@ fn complete_matching(
         .collect()
 }
 
-/// Refuse commands that open the TUI when there is no terminal to open it on.
-///
-/// Raw mode is set on stdin when that is a terminal and on `/dev/tty` when it
-/// is not, so `echo hi | p2pmux` in a shell has somewhere to draw and is let
-/// through. Only with neither — cron, a script, `ssh` without `-t` — does
-/// setup fail, and it fails with a bare `No such device or address`. Name the
-/// command and the way out instead.
 /// Refuse a command that is about to start or join a session when it could not keep one.
 ///
 /// Before the trust warning and the telemetry question, which are about something that will
@@ -697,6 +690,13 @@ fn require_usable_directories() -> Result<(), Box<dyn Error>> {
     Ok(crate::config::check_usable()?)
 }
 
+/// Refuse commands that open the TUI when there is no terminal to open it on.
+///
+/// Raw mode is set on stdin when that is a terminal and on `/dev/tty` when it
+/// is not, so `echo hi | p2pmux` in a shell has somewhere to draw and is let
+/// through. Only with neither — cron, a script, `ssh` without `-t` — does
+/// setup fail, and it fails with a bare `No such device or address`. Name the
+/// command and the way out instead.
 fn require_terminal(command: &str) -> Result<(), Box<dyn Error>> {
     let controlling_terminal = || {
         std::fs::OpenOptions::new()
@@ -705,18 +705,26 @@ fn require_terminal(command: &str) -> Result<(), Box<dyn Error>> {
             .open("/dev/tty")
             .is_ok()
     };
-    if io::stdin().is_terminal() || controlling_terminal() {
-        return Ok(());
-    }
     let name = if command.is_empty() {
         "p2pmux".to_string()
     } else {
         format!("p2pmux {command}")
     };
-    Err(io::Error::other(format!(
-        "`{name}` needs a terminal; run it from an interactive shell, or `ssh -t`"
-    ))
-    .into())
+    if !io::stdin().is_terminal() && !controlling_terminal() {
+        return Err(io::Error::other(format!(
+            "`{name}` needs a terminal; run it from an interactive shell, or `ssh -t`"
+        ))
+        .into());
+    }
+    // `dumb` is how a terminal says that it cannot move a cursor: an editor's shell buffer, a
+    // build log. All it would show is the escape sequences themselves (issue #176).
+    if std::env::var_os("TERM").is_some_and(|term| term == "dumb") {
+        return Err(io::Error::other(format!(
+            "`{name}` draws a full screen, and this terminal says it cannot (TERM=dumb)"
+        ))
+        .into());
+    }
+    Ok(())
 }
 
 /// Run the commands that must not pay for an async runtime, returning `None`

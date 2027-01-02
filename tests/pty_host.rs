@@ -213,6 +213,22 @@ fn pane_shells_learn_their_pane_id_and_plain_shells_do_not() {
     pair.shutdown().expect("PTY should shut down cleanly");
 }
 
+/// Issue #176: a pane keeps and draws 24-bit colour, and nothing in it could find that out.
+#[test]
+fn a_pane_says_it_shows_24_bit_colour() {
+    let size = PtySize {
+        rows: 24,
+        cols: 80,
+        pixel_width: 0,
+        pixel_height: 0,
+    };
+    let report = b"printf 'colour=[%s][%s]\\n' \"$TERM\" \"$COLORTERM\"\n";
+    let mut pane =
+        PtyHost::spawn_default_shell_with_cwd(size, None, Some(1)).expect("pane PTY should spawn");
+    run_until(&mut pane, report, "colour=[xterm-256color][truecolor]");
+    pane.shutdown().expect("PTY should shut down cleanly");
+}
+
 /// Issue #169: the reader used to queue without limit, so a few seconds of
 /// `yes` became minutes of drawing that Ctrl+C could not take back.
 #[test]

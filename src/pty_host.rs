@@ -343,6 +343,9 @@ impl PtyHost {
             }
         };
         command.env("TERM", "xterm-256color");
+        // True of every pane whatever the outer terminal says, which is why it is not inherited:
+        // the emulator keeps 24-bit colour and draws it back out.
+        command.env("COLORTERM", "truecolor");
         // Cleared before either is set, because a PTY inherits this process's
         // environment and p2pmux is very often started from inside a p2pmux
         // pane. A shell that is not a roster pane — `p2pmux local`, the
