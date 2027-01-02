@@ -44,7 +44,8 @@ impl PaneMouseProtocol {
 /// `less`, `man` and `git log` live on the alternate screen and never turn on
 /// mouse reporting, so the wheel has nowhere to go unless it becomes the arrow
 /// keys those programs already understand. xterm calls this alternate scroll.
-/// One notch, one arrow: application cursor mode uses `SS3`, otherwise CSI.
+/// One notch, one arrow: application cursor mode uses `SS3`, otherwise CSI. A program for which
+/// arrows are commands turns this off with `DECRST 1007` (issue #215).
 pub(crate) fn alternate_scroll_bytes(
     screen: &vt100::Screen,
     alternate: bool,
@@ -53,7 +54,10 @@ pub(crate) fn alternate_scroll_bytes(
     // `alternate` is not `screen.alternate_screen()`. A guest rebuilds the grid
     // from a dump that omits that mode, and the caller passes the bit the host
     // sent beside it.
-    if screen.mouse_protocol_mode() != vt100::MouseProtocolMode::None || !alternate {
+    if screen.mouse_protocol_mode() != vt100::MouseProtocolMode::None
+        || !alternate
+        || !screen.alternate_scroll()
+    {
         return None;
     }
     Some(match (up, screen.application_cursor()) {
@@ -189,6 +193,16 @@ mod tests {
         assert_eq!(scroll(parser.screen(), true), Some(&b"\x1bOA"[..]));
         parser.process(b"\x1b[?1000h");
         assert_eq!(scroll(parser.screen(), true), None);
+        parser.process(b"\x1b[?1000l\x1b[?1l\x1b[?1007l");
+        assert_eq!(scroll(parser.screen(), true), None, "turned off");
+        // A guest's parser is built from a dump, so the dump has to say so.
+        let mut guest = vt100::Parser::new(2, 8, 0);
+        guest.process(&parser.screen().state_formatted());
+        assert_eq!(alternate_scroll_bytes(guest.screen(), true, true), None);
+        parser.process(b"\x1b[?1007h");
+        assert_eq!(scroll(parser.screen(), true), Some(&b"\x1b[A"[..]));
+        guest.process(&parser.screen().state_formatted());
+        assert!(alternate_scroll_bytes(guest.screen(), true, true).is_some());
         // The guest's parser never has the mode bit. The side flag is the bit.
         let plain = vt100::Parser::new(2, 8, 0);
         assert_eq!(
