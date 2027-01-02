@@ -31,7 +31,7 @@ CTRL_P = b"\x10"
 IDLE_AFTER = 30.0  # lease.rs IDLE_AFTER
 PANE_HEADER = re.compile(r"Pane #(\d+) host: (\S+)")
 
-GUEST_EXIT_NOTICE = "exited — input disabled; pane host can close with Ctrl+P, X"
+GUEST_EXIT_NOTICE = "exited — input disabled; pane host can close with Ctrl+P, x"
 
 
 def owners(screen: str) -> list[str]:

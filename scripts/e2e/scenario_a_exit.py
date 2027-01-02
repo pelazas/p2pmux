@@ -27,8 +27,8 @@ from driver import (  # noqa: E402
     rss_kb,
 )
 
-HOST_EXIT_NOTICE = "exited — close with Ctrl+P, X"
-GUEST_EXIT_NOTICE = "exited — input disabled; pane host can close with Ctrl+P, X"
+HOST_EXIT_NOTICE = "exited — close with Ctrl+P, x"
+GUEST_EXIT_NOTICE = "exited — input disabled; pane host can close with Ctrl+P, x"
 
 
 def pane_body(screen: str) -> str:
