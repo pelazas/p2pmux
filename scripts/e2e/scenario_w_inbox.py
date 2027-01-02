@@ -229,7 +229,8 @@ def run_once(index: int, verbose: bool) -> list[tuple[str, bool, str]]:
             )
         check(
             "nothing is said about machines until there are two",
-            "asleep" not in screen and " ✓ " not in screen,
+            # A finished agent elsewhere on this machine has a ✓ of its own.
+            "asleep" not in screen and (not machine_is_quiet or " ✓ " not in screen),
             screen[:600],
         )
         peer.send(CTRL_O)
