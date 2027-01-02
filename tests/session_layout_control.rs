@@ -175,6 +175,8 @@ async fn next_event(member: &mut p2pmux::session::SharedLayoutMember) -> LayoutC
 /// ones that can be read, so the host took it for nonsense and dropped the member.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_member_that_joins_a_fleet_keeps_its_place_in_the_session() {
+    // What a machine in no fleet says when it starts.
+    p2pmux::session::set_local_member_kind(MemberKind::Unspecified);
     let host = HostSession::from_transport(loopback_transport().await).expect("host");
     let coordinator = SharedLayoutHost::new(host, 24, 80).expect("shared host");
     let accept = {
