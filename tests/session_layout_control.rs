@@ -2,6 +2,7 @@ use std::{net::Ipv4Addr, time::Duration};
 
 use iroh::{Endpoint, RelayMode, endpoint::presets};
 use p2pmux::{
+    layout::MemberKind,
     lease::LeaseState,
     ledger::entry_hash,
     protocol::{
@@ -168,6 +169,43 @@ async fn next_event(member: &mut p2pmux::session::SharedLayoutMember) -> LayoutC
         .await
         .expect("control event should arrive")
         .expect("control stream should remain open")
+}
+
+/// A member that joins a fleet during the session says so. The message was missing from the list of
+/// ones that can be read, so the host took it for nonsense and dropped the member.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_member_that_joins_a_fleet_keeps_its_place_in_the_session() {
+    let host = HostSession::from_transport(loopback_transport().await).expect("host");
+    let coordinator = SharedLayoutHost::new(host, 24, 80).expect("shared host");
+    let accept = {
+        let coordinator = coordinator.clone();
+        tokio::spawn(async move { coordinator.accept_one_member().await })
+    };
+    let mut member = join_layout(loopback_transport().await, coordinator.ticket().clone())
+        .await
+        .expect("member joins");
+    accept.await.expect("accept task").expect("accept member");
+    assert!(matches!(
+        next_event(&mut member).await,
+        LayoutControlEvent::Snapshot(_)
+    ));
+
+    member
+        .try_declare_kind(MemberKind::Machine)
+        .expect("declared");
+    let event = next_event(&mut member).await;
+    let LayoutControlEvent::Commit(commit) = event else {
+        panic!("the host did not take it: {event:?}");
+    };
+    let members = commit.state.expect("layout").members;
+    assert!(
+        members.iter().any(|found| found.peer_id == member.peer_id
+            && found.member_kind == p2pmux::protocol::MemberKind::Machine as i32),
+        "{members:?}"
+    );
+
+    member.shutdown().await;
+    coordinator.close().await;
 }
 
 fn create_request(request_id: u64, base_revision: u64) -> LayoutRequest {
