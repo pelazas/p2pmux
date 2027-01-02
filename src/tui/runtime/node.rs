@@ -18,9 +18,10 @@ use crate::{
     protocol::{
         AgentRoster, AgentRosterState, MAX_AGENT_CWD_BYTES, MAX_AGENT_MESSAGE_BYTES, Presence,
     },
+    screen::FrozenHistory,
     tui::{
-        AgentOverlayRow, LocalScrollback, LocalScrollbackWindow, NodeLeaseSnapshots,
-        NodeScreenSnapshot, NodeScreenSnapshots, UiIntent,
+        AgentOverlayRow, LocalScrollback, NodeLeaseSnapshots, NodeScreenSnapshot,
+        NodeScreenSnapshots, UiIntent,
         clock::unix_ms_now,
         geometry::{contains_leaf, visible_leaf_panes},
         member_label,
@@ -376,45 +377,37 @@ impl SharedLayoutRuntime {
         if pane.screen.screen().alternate_screen() {
             return LocalScrollback::AlternateScreen;
         }
-        let (total_rows, _) = pane.screen.history_metadata();
-        if total_rows == 0 {
+        if pane.screen.retained_scrollback() == 0 {
             return LocalScrollback::Empty;
         }
-        LocalScrollback::Window(Box::new(LocalScrollbackWindow {
-            total_rows,
-            screen: pane.screen.screen().clone(),
-            lines: pane.screen.frozen_lines(),
-        }))
+        LocalScrollback::Window(Box::new(pane.screen.freeze()))
     }
 
-    /// Read a copy from the pane owner, whose normal-screen buffer retains all
-    /// of the rows an attached client's sparse viewport cache may have evicted.
+    /// The text of a selection.
+    ///
+    /// One that reaches into scrollback was made over the frozen history the client is
+    /// browsing, and is read from there: the live buffer has moved on by every line printed
+    /// since. `None` for that history is a browse session that is gone.
     pub(crate) fn node_selection_text(
         &self,
         selection: crate::tui::PaneTextSelection,
+        history: Option<&FrozenHistory>,
     ) -> Result<Option<String>, ()> {
-        if let Some(pane) = self.local.get(&selection.pane_id) {
+        if selection.anchor.scrollback != 0 || selection.cursor.scrollback != 0 {
+            let history = history.ok_or(())?;
             return Ok(selection_text(selection, |offset| {
-                if offset == 0 {
-                    Some(viewed_screen(pane.screen.screen(), 0))
-                } else {
-                    Some(std::borrow::Cow::Owned(pane.screen.view_at(offset)))
-                }
+                Some(std::borrow::Cow::Owned(history.view_at(offset)))
             }));
         }
-        let Some(pane) = self.remote.get(&selection.pane_id) else {
-            return Err(());
+        let screen = match (
+            self.local.get(&selection.pane_id),
+            self.remote.get(&selection.pane_id),
+        ) {
+            (Some(pane), _) => Some(pane.screen.screen()),
+            (None, Some(pane)) => pane.screen.screen(),
+            (None, None) => return Err(()),
         };
-        // A remote screen has no retained history on this node. The live edge
-        // is complete, but filling an older selection from it would fabricate
-        // blank-looking lines that were never available here.
-        if selection.anchor.scrollback != 0 || selection.cursor.scrollback != 0 {
-            return Err(());
-        }
-        Ok(pane
-            .screen
-            .screen()
-            .and_then(|screen| selection_text(selection, |_| Some(viewed_screen(screen, 0)))))
+        Ok(screen.and_then(|screen| selection_text(selection, |_| Some(viewed_screen(screen, 0)))))
     }
 
     pub(crate) fn node_remote_snapshot(&self, pane_id: PaneId) -> Option<Vec<u8>> {

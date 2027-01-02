@@ -516,6 +516,14 @@ impl Screen {
             .is_some_and(crate::row::Row::wrapped)
     }
 
+    /// Mark whether the text in row `row` wraps to the next line, for a row
+    /// drawn on its own rather than by running off the end of the one before.
+    pub fn set_row_wrapped(&mut self, row: u16, wrapped: bool) {
+        if let Some(row) = self.grid_mut().drawing_row_mut(row) {
+            row.wrap(wrapped);
+        }
+    }
+
     /// Returns whether the alternate screen is currently in use.
     #[must_use]
     pub fn alternate_screen(&self) -> bool {

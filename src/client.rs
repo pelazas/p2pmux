@@ -1593,9 +1593,14 @@ fn apply_screens(
             } => screen.set_kitty_keyboard_active(kitty_keyboard_active),
         }
         if let Some(screen) = screen.screen() {
-            let cache = history.entry(pane_id).or_default();
-            if cache.grid.is_some_and(|grid| grid != screen.size()) || history_len == 0 {
-                *cache = HistoryCache::default();
+            // Never add an entry here: an empty one reads as a pane with no rows to scroll to,
+            // and a pane that kept printing could not be scrolled at all.
+            let resized = history
+                .get(&pane_id)
+                .and_then(|cache| cache.grid)
+                .is_some_and(|grid| grid != screen.size());
+            if resized || history_len == 0 {
+                history.remove(&pane_id);
                 view.set_pane_scrollback_offset(pane_id, 0);
             }
         }
@@ -2607,7 +2612,7 @@ mod tests {
             &mut pending_focus,
         )
         .unwrap();
-        assert_eq!(history[&1].available_rows(), 0);
+        assert!(!history.contains_key(&1));
 
         apply_snapshot(
             &mut tui,
@@ -2633,7 +2638,7 @@ mod tests {
             &mut pending_focus,
         )
         .unwrap();
-        assert_eq!(history[&1].available_rows(), 0);
+        assert!(!history.contains_key(&1));
     }
 
     #[test]
