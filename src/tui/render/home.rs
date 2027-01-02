@@ -151,12 +151,22 @@ const HOME_KEYS_PAGED_UPDATE: &[FooterSegment] = &[
     FooterSegment::Text(" quit"),
 ];
 
+/// Between the two: the machine list under the agents has no row for adding one, as the rail
+/// does, so the key stays on the bar for as long as there is room for it (issue #147).
+const HOME_KEYS_MEDIUM: &[FooterSegment] = &[
+    FooterSegment::Key("enter"),
+    FooterSegment::Text(" open   "),
+    FooterSegment::Key("m"),
+    FooterSegment::Text(" machines   "),
+    FooterSegment::Key("a"),
+    FooterSegment::Text(" add machine   "),
+    FooterSegment::Key("q"),
+    FooterSegment::Text(" quit"),
+];
 /// What survives when the window is too narrow for the bar above it.
 ///
 /// Ordered by what a person cannot work out for themselves. Enter is the whole
-/// screen's verb and `q` is the way out, so those are last to go; adding a
-/// machine and opening a terminal are discoverable from the machines rail once
-/// you are there, and paging announces itself with `page 1 of 2` in the header.
+/// screen's verb and `q` is the way out, so those are last to go, and paging announces itself with `page 1 of 2` in the header.
 const HOME_KEYS_SHORT: &[FooterSegment] = &[
     FooterSegment::Key("enter"),
     FooterSegment::Text(" open   "),
@@ -186,18 +196,33 @@ const HOME_KEYS_UPDATE_CORE: &[FooterSegment] = &[
     FooterSegment::Key("q"),
     FooterSegment::Text(" quit"),
 ];
-const HOME_KEYS_TIERS: &[&[FooterSegment]] = &[HOME_KEYS, HOME_KEYS_SHORT, HOME_KEYS_CORE];
+const HOME_KEYS_TIERS: &[&[FooterSegment]] =
+    &[HOME_KEYS, HOME_KEYS_MEDIUM, HOME_KEYS_SHORT, HOME_KEYS_CORE];
 const HOME_KEYS_UPDATE_TIERS: &[&[FooterSegment]] = &[
     HOME_KEYS_UPDATE,
     HOME_KEYS_UPDATE_SHORT,
     HOME_KEYS_UPDATE_CORE,
 ];
-const HOME_KEYS_PAGED_TIERS: &[&[FooterSegment]] =
-    &[HOME_KEYS_PAGED, HOME_KEYS_SHORT, HOME_KEYS_CORE];
+const HOME_KEYS_PAGED_TIERS: &[&[FooterSegment]] = &[
+    HOME_KEYS_PAGED,
+    HOME_KEYS_MEDIUM,
+    HOME_KEYS_SHORT,
+    HOME_KEYS_CORE,
+];
 const HOME_KEYS_PAGED_UPDATE_TIERS: &[&[FooterSegment]] = &[
     HOME_KEYS_PAGED_UPDATE,
     HOME_KEYS_UPDATE_SHORT,
     HOME_KEYS_UPDATE_CORE,
+];
+const HOME_KEYS_MACHINE_MEDIUM: &[FooterSegment] = &[
+    FooterSegment::Key("enter"),
+    FooterSegment::Text(" terminal there   "),
+    FooterSegment::Key("a"),
+    FooterSegment::Text(" add machine   "),
+    FooterSegment::Key("esc"),
+    FooterSegment::Text(" back   "),
+    FooterSegment::Key("q"),
+    FooterSegment::Text(" quit"),
 ];
 /// On a machine row `enter` means something else, so the short tier says which.
 const HOME_KEYS_MACHINE_SHORT: &[FooterSegment] = &[
@@ -208,8 +233,12 @@ const HOME_KEYS_MACHINE_SHORT: &[FooterSegment] = &[
     FooterSegment::Key("q"),
     FooterSegment::Text(" quit"),
 ];
-const HOME_KEYS_MACHINE_TIERS: &[&[FooterSegment]] =
-    &[HOME_KEYS_MACHINE, HOME_KEYS_MACHINE_SHORT, HOME_KEYS_CORE];
+const HOME_KEYS_MACHINE_TIERS: &[&[FooterSegment]] = &[
+    HOME_KEYS_MACHINE,
+    HOME_KEYS_MACHINE_MEDIUM,
+    HOME_KEYS_MACHINE_SHORT,
+    HOME_KEYS_CORE,
+];
 
 /// Column widths. The machine and agent columns are fixed so the eye can read
 /// down them; everything the row has left over goes to what the agent is doing,
@@ -959,6 +988,16 @@ fn machine_rail(tui: &MultiPaneTui, theme: &UiTheme, area: Rect) -> Vec<Line<'st
     lines
 }
 
+/// How the machine the cursor is on is told from the others, in all three lists.
+fn machine_style(style: Style, selected: bool, theme: &UiTheme) -> Style {
+    if !selected {
+        return style;
+    }
+    style
+        .bg(theme.agent_overlay_selected_background)
+        .add_modifier(Modifier::BOLD)
+}
+
 fn machine_rail_line(
     machine: &MachineRow,
     selected: bool,
@@ -977,12 +1016,13 @@ fn machine_rail_line(
         &sanitize_single_line(&machine.name),
         budget.saturating_sub(reserved).max(1),
     );
-    let mut name_style = Style::default().fg(theme.agent_overlay_foreground);
+    let name_style = machine_style(
+        Style::default().fg(theme.agent_overlay_foreground),
+        selected,
+        theme,
+    );
     let mut detail_style = Style::default().fg(theme.agent_overlay_muted);
     if selected {
-        name_style = name_style
-            .bg(theme.agent_overlay_selected_background)
-            .add_modifier(Modifier::BOLD);
         detail_style = detail_style.bg(theme.agent_overlay_selected_background);
     }
     Line::from(vec![
@@ -1111,10 +1151,20 @@ fn machine_table(tui: &MultiPaneTui, theme: &UiTheme, width: u16) -> Vec<Line<'s
                 .add_modifier(Modifier::BOLD),
         ),
     ];
-    let (fleet, guests): (Vec<_>, Vec<_>) = rows.iter().partition(|row| row.owned);
-    for machine in fleet {
-        lines.push(Line::styled(
-            format!(" {}", machine_line(machine, name_width, Some(width))),
+    let line = |index: usize, machine: &MachineRow, style: Style| {
+        Line::from(vec![
+            Span::raw(" "),
+            Span::styled(
+                machine_line(machine, name_width, Some(width)),
+                machine_style(style, tui.home_machine == Some(index), theme),
+            ),
+        ])
+    };
+    let (fleet, guests): (Vec<_>, Vec<_>) = rows.iter().enumerate().partition(|(_, row)| row.owned);
+    for (index, machine) in fleet {
+        lines.push(line(
+            index,
+            machine,
             Style::default().fg(theme.agent_overlay_foreground),
         ));
     }
@@ -1128,9 +1178,10 @@ fn machine_table(tui: &MultiPaneTui, theme: &UiTheme, width: u16) -> Vec<Line<'s
                 .fg(theme.agent_overlay_muted)
                 .add_modifier(Modifier::BOLD),
         ));
-        for machine in guests {
-            lines.push(Line::styled(
-                format!(" {}", machine_line(machine, name_width, Some(width))),
+        for (index, machine) in guests {
+            lines.push(line(
+                index,
+                machine,
                 Style::default().fg(theme.agent_overlay_secondary),
             ));
         }
@@ -1141,10 +1192,14 @@ fn machine_table(tui: &MultiPaneTui, theme: &UiTheme, width: u16) -> Vec<Line<'s
 /// Fleet health in one line, for a terminal with room for nothing else.
 fn machine_strip(tui: &MultiPaneTui, theme: &UiTheme) -> Vec<Line<'static>> {
     let mut spans = vec![Span::raw(" ")];
-    for machine in &machine_rows(tui) {
+    for (index, machine) in machine_rows(tui).iter().enumerate() {
         spans.push(Span::styled(
             sanitize_single_line(&machine.name),
-            Style::default().fg(theme.agent_overlay_foreground),
+            machine_style(
+                Style::default().fg(theme.agent_overlay_foreground),
+                tui.home_machine == Some(index),
+                theme,
+            ),
         ));
         spans.push(Span::styled(
             if machine.reachable {
@@ -1380,6 +1435,60 @@ mod tests {
                     .collect::<String>()
             })
             .collect()
+    }
+
+    /// Issue #147: only the rail marked the machine `m` had picked. The two narrower lists
+    /// left Enter and the arrows acting on a machine nothing on screen named.
+    #[test]
+    fn the_picked_machine_is_marked_in_every_machine_list() {
+        use ratatui::{Terminal, backend::TestBackend, layout::Rect};
+
+        use crate::tui::home::{MachinePanel, home_layout};
+
+        let agents = [
+            ("laptop", "claude", AgentRosterState::Working),
+            ("droplet", "codex", AgentRosterState::Working),
+        ];
+        for (width, height, panel) in [
+            (100, 24, MachinePanel::Rail),
+            (60, 24, MachinePanel::Table),
+            (60, 7, MachinePanel::Strip),
+        ] {
+            let mut tui = crate::tui::test_support::home_tui(&agents);
+            tui.set_home_open(true, "test");
+            let selected = tui.theme.agent_overlay_selected_background;
+            let marked = |tui: &MultiPaneTui| {
+                let mut terminal =
+                    Terminal::new(TestBackend::new(width, height)).expect("terminal");
+                terminal
+                    .draw(|frame| super::render_home(frame, tui, &BTreeMap::new(), 0))
+                    .expect("render");
+                let area = Rect::new(0, 0, width, height);
+                let layout = home_layout(tui.geometry(area).content, tui);
+                assert_eq!(layout.machine_panel, panel, "{width}x{height}");
+                let buffer = terminal.backend().buffer();
+                layout
+                    .machines
+                    .positions()
+                    .filter(|position| buffer[*position].bg == selected)
+                    .map(|position| buffer[position].symbol().to_owned())
+                    .collect::<String>()
+            };
+            assert_eq!(marked(&tui), "", "{width}x{height}: nothing is picked yet");
+            let machines = crate::tui::home::machine_rows(&tui);
+            for (index, machine) in machines.iter().enumerate() {
+                tui.home_machine = Some(index);
+                let text = marked(&tui);
+                assert!(
+                    text.starts_with(&machine.name),
+                    "{width}x{height}: {text:?}"
+                );
+            }
+            assert!(
+                screen(&tui, width, height).concat().contains("add"),
+                "{width}x{height}: adding a machine is still on screen"
+            );
+        }
     }
 
     /// The rule, checked at the boundary where it is consumed rather than only
