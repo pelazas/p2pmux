@@ -347,6 +347,12 @@ Over `ssh` or in a bare TTY, where none of those exist, p2pmux asks the terminal
 via OSC 52; terminals that do not implement it drop the request silently, so a copy can be
 reported that did not land.
 
+A program in a pane can copy too, such as an editor or `tmux` inside it, if you allow it: set
+`program_clipboard = true` under `[ui]` in `config.toml`. It is off by default, because printing a
+file somebody else wrote is enough to send the sequence (OSC 52), and what it copies is what you
+paste next. The setting covers panes on your own machine only. A program can never read the
+clipboard, and a program on somebody else's machine can never write to yours.
+
 Dragging out through the top or the bottom of a pane scrolls it, and keeps scrolling while you hold
 the pointer there, so a selection is not limited to what fits on screen. Both ends stay on the lines
 they were placed on rather than on the rows they happened to land on, so what you copy is every line

@@ -344,7 +344,13 @@ pub struct PaneCallbacks {
     replies: Vec<u8>,
     /// DECSCUSR parameter last seen, 0 through 6. `vt100` does not track it.
     cursor_style: u8,
+    /// What a program last asked to have on the clipboard, in base64, if nobody has taken it.
+    clipboard: Option<String>,
 }
+
+/// The most base64 a program may put on the clipboard at once. It has to fit in one frame to the
+/// client, with room to spare.
+const MAX_CLIPBOARD_BASE64: usize = 600_000;
 
 impl PaneCallbacks {
     fn reply(&mut self, bytes: &[u8]) {
@@ -367,6 +373,17 @@ impl vt100::Callbacks for PaneCallbacks {
     /// `osc_dispatch` and only reaches this callback for a standalone bell.
     fn audible_bell(&mut self, _: &mut vt100::Screen) {
         self.count = self.count.saturating_add(1);
+    }
+
+    /// Keeps the last thing a program asked to have copied (`OSC 52`).
+    ///
+    /// A program that asks to *read* the clipboard gets no answer: `paste_from_clipboard` is left
+    /// unimplemented on purpose. So is clearing it, and X11's primary selection.
+    fn copy_to_clipboard(&mut self, _: &mut vt100::Screen, selection: &[u8], data: &[u8]) {
+        let clipboard = selection.is_empty() || selection.iter().any(|name| b"cs".contains(name));
+        if clipboard && (1..=MAX_CLIPBOARD_BASE64).contains(&data.len()) {
+            self.clipboard = String::from_utf8(data.to_vec()).ok();
+        }
     }
 
     fn unhandled_csi(
@@ -610,6 +627,11 @@ impl HostScreen {
     /// a far better completion signal than inferring one from how long the pane stayed quiet.
     pub fn take_bell_count(&mut self) -> u64 {
         std::mem::take(&mut self.parser.callbacks_mut().count)
+    }
+
+    /// What a program asked to have on the clipboard since the last call, in base64.
+    pub fn take_clipboard(&mut self) -> Option<String> {
+        self.parser.callbacks_mut().clipboard.take()
     }
 
     /// Returns available rows and the monotonic end position without formatting rows.
@@ -1713,6 +1735,47 @@ mod tests {
 
         screen.process_pty(b"\x07\x07").expect("processed");
         assert_eq!(screen.take_bell_count(), 2);
+    }
+
+    #[test]
+    fn a_program_can_offer_text_for_the_clipboard_but_not_read_it() {
+        let mut screen = HostScreen::new(24, 80).expect("valid dimensions");
+        let mut offered = |bytes: &[u8]| {
+            screen.process_pty(bytes).expect("processed");
+            (screen.take_clipboard(), screen.take_query_replies())
+        };
+        let text = |text: &str| (Some(String::from(text)), Vec::new());
+        assert_eq!(offered(b"\x1b]52;c;aGk=\x07"), text("aGk="));
+        assert_eq!(offered(b""), (None, Vec::new()), "it is taken once");
+        // What tmux sends, and the other way to end it.
+        assert_eq!(offered(b"\x1b]52;;aGk=\x1b\\"), text("aGk="));
+        // Split between two reads, and two in a row: the later one is what was copied.
+        assert_eq!(offered(b"\x1b]52;c;aG"), (None, Vec::new()));
+        assert_eq!(offered(b"k=\x07"), text("aGk="));
+        assert_eq!(
+            offered(b"\x1b]52;c;YQ==\x07\x1b]52;c;Yg==\x07"),
+            text("Yg==")
+        );
+
+        for ignored in [
+            &b"\x1b]52;c;?\x07"[..],
+            b"\x1b]52;c;\x07",
+            b"\x1b]52;p;aGk=\x07",
+            b"\x1b]52;c;not base64\x07",
+        ] {
+            assert_eq!(offered(ignored), (None, Vec::new()), "{ignored:?}");
+        }
+        let long = |length| format!("\x1b]52;c;{}\x07", "A".repeat(length));
+        assert!(
+            offered(long(super::MAX_CLIPBOARD_BASE64).as_bytes())
+                .0
+                .is_some()
+        );
+        assert!(
+            offered(long(super::MAX_CLIPBOARD_BASE64 + 4).as_bytes())
+                .0
+                .is_none()
+        );
     }
 
     /// Output shaped like a busy agent pane: colour, cursor moves, redraws, and an

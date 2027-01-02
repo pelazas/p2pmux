@@ -167,6 +167,10 @@ pub enum NodeMessage {
         /// a message of its own, which a client from before it would not have understood.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         bell: bool,
+        /// What a program in a pane on this machine asked to have on the clipboard, in base64.
+        /// Whether it gets it is the client's decision.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clipboard: Option<String>,
     },
     /// A frozen, render-ready host viewport.  This deliberately uses the normal screen codec:
     /// history is never replayed through a second client-side VT parser.

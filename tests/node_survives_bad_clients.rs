@@ -355,6 +355,41 @@ fn a_bell_in_a_pane_reaches_the_client_once() {
     assert!(!bell);
 }
 
+/// Issue #167: text a program copied went nowhere. One that copies without stopping does not
+/// flood the client, and the last thing it copied is what arrives in the end.
+#[test]
+fn what_a_program_copies_reaches_the_client() {
+    let fixture = Fixture::start("clipboard");
+    let (mut stream, mut reader, _) = attach(&fixture.socket);
+    receive_until_snapshot(&mut reader);
+    send(
+        &mut stream,
+        &ClientMessage::Input {
+            bytes:
+                b"for i in 1 2 3 4 5 6 7 8 9; do printf '\\033]52;c;YWJ'$i'\\a'; sleep 0.02; done\r"
+                    .to_vec(),
+            pane_id: Some(1),
+            perf_id: None,
+        },
+    );
+    let started = Instant::now();
+    let mut told: u128 = 0;
+    receive_until(&mut reader, "the last copy", |message| {
+        let NodeMessage::Screens {
+            clipboard: Some(text),
+            ..
+        } = message
+        else {
+            return false;
+        };
+        told += 1;
+        text == "YWJ9"
+    });
+    // One at once, and one for each 250 ms the nine took on this machine.
+    let allowed = 2 + started.elapsed().as_millis() / 250;
+    assert!(told <= allowed, "{told} messages, {allowed} allowed");
+}
+
 /// The shape that ends sessions on a developer's machine: a p2pmux started with
 /// a sandbox `HOME` -- every e2e scenario, every probe script -- sweeping the
 /// socket directory, which `HOME` does not move. It has no record of the
@@ -466,7 +501,7 @@ fn receive_until_screens(reader: &mut BufReader<UnixStream>) -> NodeMessage {
 fn receive_until(
     reader: &mut BufReader<UnixStream>,
     wanted: &str,
-    matches: impl Fn(&NodeMessage) -> bool,
+    mut matches: impl FnMut(&NodeMessage) -> bool,
 ) -> NodeMessage {
     let deadline = Instant::now() + RECEIVE_TIMEOUT;
     loop {

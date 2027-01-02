@@ -10,7 +10,7 @@ use serde::Deserialize;
 
 static CONFIG_WRITE_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
-const DEFAULT_CONFIG_TEMPLATE: &str = "# p2pmux local configuration\n#\n# display_name is visible to peers.\n# display_name = \"your-name\"\n#\n# Telemetry is not configured here. It is one file and one command, so that\n# revoking it is one thing to delete rather than a key to find:\n#   p2pmux telemetry show    print the exact line this machine would send\n#   p2pmux telemetry off     stop sending it\n# The answer lives beside this file, in telemetry.json.\n\n# UI chrome is local to this client and is never shared with session peers.\n[ui]\n# Draw the panes nobody is reading dimmed, so a glance finds the one you are in.\n# Off by default: how faint SGR 2 renders is your terminal's choice, not ours.\n# The pane under the pointer, one scrolled back, one a peer is driving and one\n# whose agent wants you are never dimmed -- those are panes somebody is reading.\n# dim_unfocused_panes = false\n\n[ui.theme]\n# Named colors: black, red, green, yellow, blue, magenta, cyan, white, gray, dark_gray, light_red, light_green, light_yellow, light_blue, light_magenta, light_cyan\n# Hex colors: #RRGGBB\n#\n# footer_background = \"#1e1e1e\"\n# footer_muted = \"white\"\n# footer_accent = \"#dc322f\"\n# footer_orange = \"#ff7846\"\n# tab_active_background = \"#dc322f\"\n# tab_foreground = \"white\"\n# tab_separator = \"dark_gray\"\n# copy_feedback_accent = \"#ff4500\"\n# agent_overlay_chrome = \"#ff4500\"\n# agent_overlay_selected_background = \"#2a2a2a\"\n# agent_overlay_muted = \"#919db4\"\n# agent_overlay_warm = \"#ffb84d\"\n# agent_overlay_attention = \"#ffb000\"\n# agent_overlay_error = \"#dc322f\"\n# agent_overlay_foreground = \"white\"\n# agent_overlay_secondary = \"gray\"\n# pane_border_free_focused = \"white\"\n# pane_border_unknown_focused = \"yellow\"\n# pane_border_chord_focused = \"#ff1a1a\"\n# pane_border_hovered = \"gray\"\n# pane_border_idle = \"dark_gray\"\n# pane_border_remote_control = \"#ff4500\"\n#\n# One color per member, in join order, identifying who is watching which tab and pane,\n# and coloring the border of any pane that member is driving.\n# List up to 8; the slots you leave out keep their built-in color.\n# member_colors = [\"#ff6a13\", \"#7ed67e\", \"#f06292\", \"#7986cb\", \"#4db6ac\", \"#ba68c8\", \"#c0ca33\", \"#90a4ae\"]\n";
+const DEFAULT_CONFIG_TEMPLATE: &str = "# p2pmux local configuration\n#\n# display_name is visible to peers.\n# display_name = \"your-name\"\n#\n# Telemetry is not configured here. It is one file and one command, so that\n# revoking it is one thing to delete rather than a key to find:\n#   p2pmux telemetry show    print the exact line this machine would send\n#   p2pmux telemetry off     stop sending it\n# The answer lives beside this file, in telemetry.json.\n\n# UI chrome is local to this client and is never shared with session peers.\n[ui]\n# Draw the panes nobody is reading dimmed, so a glance finds the one you are in.\n# Off by default: how faint SGR 2 renders is your terminal's choice, not ours.\n# The pane under the pointer, one scrolled back, one a peer is driving and one\n# whose agent wants you are never dimmed -- those are panes somebody is reading.\n# dim_unfocused_panes = false\n#\n# Let a program in a pane on this machine, such as an editor, put text on your clipboard (OSC 52).\n# Off by default: a file you print can do it too. Reading the clipboard is never allowed.\n# program_clipboard = false\n\n[ui.theme]\n# Named colors: black, red, green, yellow, blue, magenta, cyan, white, gray, dark_gray, light_red, light_green, light_yellow, light_blue, light_magenta, light_cyan\n# Hex colors: #RRGGBB\n#\n# footer_background = \"#1e1e1e\"\n# footer_muted = \"white\"\n# footer_accent = \"#dc322f\"\n# footer_orange = \"#ff7846\"\n# tab_active_background = \"#dc322f\"\n# tab_foreground = \"white\"\n# tab_separator = \"dark_gray\"\n# copy_feedback_accent = \"#ff4500\"\n# agent_overlay_chrome = \"#ff4500\"\n# agent_overlay_selected_background = \"#2a2a2a\"\n# agent_overlay_muted = \"#919db4\"\n# agent_overlay_warm = \"#ffb84d\"\n# agent_overlay_attention = \"#ffb000\"\n# agent_overlay_error = \"#dc322f\"\n# agent_overlay_foreground = \"white\"\n# agent_overlay_secondary = \"gray\"\n# pane_border_free_focused = \"white\"\n# pane_border_unknown_focused = \"yellow\"\n# pane_border_chord_focused = \"#ff1a1a\"\n# pane_border_hovered = \"gray\"\n# pane_border_idle = \"dark_gray\"\n# pane_border_remote_control = \"#ff4500\"\n#\n# One color per member, in join order, identifying who is watching which tab and pane,\n# and coloring the border of any pane that member is driving.\n# List up to 8; the slots you leave out keep their built-in color.\n# member_colors = [\"#ff6a13\", \"#7ed67e\", \"#f06292\", \"#7986cb\", \"#4db6ac\", \"#ba68c8\", \"#c0ca33\", \"#90a4ae\"]\n";
 
 #[derive(Debug)]
 pub enum ConfigError {
@@ -76,6 +76,11 @@ pub struct UiConfig {
     /// into, and watching a pane on someone else's machine is what this program
     /// is for.
     pub dim_unfocused_panes: bool,
+    /// Whether a program in a pane on this machine may put text on the clipboard (`OSC 52`).
+    ///
+    /// Off by default: printing a file somebody else wrote is enough to send the sequence, and
+    /// what it leaves on the clipboard is pasted into a shell later.
+    pub program_clipboard: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -174,6 +179,7 @@ struct UiConfigFile {
     #[serde(default)]
     theme: UiThemeFile,
     dim_unfocused_panes: Option<bool>,
+    program_clipboard: Option<bool>,
     #[serde(flatten)]
     unknown: BTreeMap<String, toml::Value>,
 }
@@ -404,6 +410,7 @@ pub(crate) fn load_config_reporting(path: &Path) -> Result<(Config, Vec<String>)
             ui: UiConfig {
                 theme,
                 dim_unfocused_panes: config.ui.dim_unfocused_panes.unwrap_or(false),
+                program_clipboard: config.ui.program_clipboard.unwrap_or(false),
             },
         },
         warnings,
@@ -791,11 +798,11 @@ mod tests {
             .collect();
         let (_, lines) = lines_for(uncommented.as_bytes());
         assert!(lines.is_empty(), "{lines:?}");
-        // Two outside the theme, and one per theme field.
+        // Three outside the theme, and one per theme field.
         let theme_fields = format!("{:?}", UiThemeFile::default())
             .matches(": None")
             .count();
-        assert_eq!(known_keys().len(), 2 + theme_fields);
+        assert_eq!(known_keys().len(), 3 + theme_fields);
     }
 
     #[test]
