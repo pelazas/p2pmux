@@ -1,0 +1,4 @@
+# Tests start real sessions. Without this, each run adds its peers to the developer's own
+# telemetry, which is sent with the next session they start.
+[env]
+P2PMUX_TELEMETRY = "0"
