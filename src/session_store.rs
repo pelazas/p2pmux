@@ -608,7 +608,7 @@ impl SessionStore {
             let path = entry.path();
             if !matches!(
                 path.extension().and_then(|value| value.to_str()),
-                Some("bootstrap" | "log" | "error")
+                Some("bootstrap" | "log" | "error" | "ended")
             ) {
                 continue;
             }

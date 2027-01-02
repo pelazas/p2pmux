@@ -1291,9 +1291,11 @@ pub fn run_on(
             .and_then(|store| store.remove(&descriptor.id));
         println!("Killed {}", descriptor.name);
     } else if node_ended {
-        match node_exit_reason(descriptor) {
-            Some(reason) => println!("p2pmux node ended: {reason}"),
-            None => println!("p2pmux node ended"),
+        match node_exit(descriptor) {
+            NodeExit::Asked(reason) => println!("p2pmux node ended: {reason}"),
+            NodeExit::Died(reason) => {
+                return Err(io::Error::other(format!("p2pmux node ended: {reason}")).into());
+            }
         }
     } else if detach_acknowledged {
         println!(
@@ -1306,30 +1308,69 @@ pub fn run_on(
     Ok(())
 }
 
+/// How the node under this client came to an end.
+#[derive(Debug, Eq, PartialEq)]
+enum NodeExit {
+    /// Somebody ended the session, here or on the machine that hosts it.
+    Asked(String),
+    /// Nobody did, and the shells in it are gone.
+    Died(String),
+}
+
 /// What the node said on its way out, if it left anything.
 ///
-/// Two places, because a node ends in two ways. One returns an error, which it
-/// writes beside its socket -- the same file `launch_background_node` reads
-/// while it is still waiting for a startup that never came. The other is a
-/// panic, which returns nothing and writes only to stderr; that is why the node
-/// is given a log rather than `/dev/null`, and why the last line of it is worth
-/// reading here.
+/// Three places, because a node ends in three ways. Asked to, it says by whom. Returning an
+/// error, it writes that beside its socket -- the same file `launch_background_node` reads
+/// while it is still waiting for a startup that never came. A panic returns nothing and writes
+/// only to stderr; that is why the node is given a log rather than `/dev/null`.
 ///
-/// A session that ends under someone working in it is the case this serves. All
-/// they had was `p2pmux node ended`, which names the event and nothing about it.
-fn node_exit_reason(descriptor: &SessionDescriptor) -> Option<String> {
-    let reported = descriptor.socket_path.with_extension("error");
-    if let Ok(message) = std::fs::read_to_string(&reported) {
-        let message = message.trim().to_owned();
-        if !message.is_empty() {
-            let _ = std::fs::remove_file(&reported);
-            return Some(message);
+/// The log is only quoted for a panic. Everything else in it is routine, and its last line
+/// once blamed a session's end on a guest that had joined an hour before (issue #168).
+fn node_exit(descriptor: &SessionDescriptor) -> NodeExit {
+    let said = |extension: &str| {
+        let path = descriptor.socket_path.with_extension(extension);
+        let message = std::fs::read_to_string(&path).ok()?.trim().to_owned();
+        if message.is_empty() {
+            return None;
         }
+        let _ = std::fs::remove_file(&path);
+        Some(message)
+    };
+    if let Some(reason) = said(crate::node::ENDED_EXTENSION) {
+        return NodeExit::Asked(reason);
+    }
+    if let Some(reason) = said("error") {
+        return NodeExit::Died(reason);
     }
     let log = descriptor.socket_path.with_extension("log");
-    let text = std::fs::read_to_string(&log).ok()?;
-    let last = text.lines().rev().find(|line| !line.trim().is_empty())?;
-    Some(format!("{}\n  its log: {}", last.trim(), log.display()))
+    let Ok(text) = std::fs::read_to_string(&log) else {
+        return NodeExit::Died(String::from("it did not say why"));
+    };
+    let lines = text.lines().collect::<Vec<_>>();
+    let panic = lines
+        .iter()
+        .rposition(|line| line.contains("' panicked at ") || line.contains(") panicked at "))
+        // One it carried on from is not what ended it.
+        .filter(|at| {
+            !lines[*at..]
+                .iter()
+                .any(|line| line.starts_with("p2pmux node:"))
+        })
+        .map(|at| {
+            lines[at..]
+                .iter()
+                .filter(|line| !line.starts_with("note: "))
+                .map(|line| line.trim())
+                .filter(|line| !line.is_empty())
+                .take(3)
+                .collect::<Vec<_>>()
+                .join("\n  ")
+        });
+    NodeExit::Died(format!(
+        "{}\n  its log: {}",
+        panic.as_deref().unwrap_or("it did not say why"),
+        log.display()
+    ))
 }
 
 fn refresh_tui_timers(
@@ -2835,31 +2876,58 @@ mod tests {
             crate::session_store::SessionRole::Coordinator,
         );
 
-        // A node that ended on its own says nothing it was not asked to say.
-        assert_eq!(node_exit_reason(&descriptor), None);
+        assert_eq!(
+            node_exit(&descriptor),
+            NodeExit::Died(String::from("it did not say why"))
+        );
 
         // An error on the way out is reported verbatim, and consumed: it
         // describes one death, and reading it twice would misattribute it.
         std::fs::write(root.join("n.error"), "the coordinator refused this build\n")
             .expect("error file");
         assert_eq!(
-            node_exit_reason(&descriptor).as_deref(),
-            Some("the coordinator refused this build")
+            node_exit(&descriptor),
+            NodeExit::Died(String::from("the coordinator refused this build"))
         );
-        assert_eq!(node_exit_reason(&descriptor), None);
+        assert!(!root.join("n.error").exists());
+
+        // Being asked to end is not a failure.
+        std::fs::write(root.join("n.ended"), "box ended the session").expect("ended file");
+        assert_eq!(
+            node_exit(&descriptor),
+            NodeExit::Asked(String::from("box ended the session"))
+        );
+
+        // Issue #168: the log's last line is not a reason just for being last.
+        let routine = "p2pmux node: not added to this fleet — gst: this machine is in no fleet\n";
+        let died = |log: &str| {
+            std::fs::write(root.join("n.log"), log).expect("log file");
+            let NodeExit::Died(reason) = node_exit(&descriptor) else {
+                panic!("nobody asked for this");
+            };
+            assert!(
+                reason.contains("n.log"),
+                "the log is worth naming: {reason}"
+            );
+            reason
+        };
+        let reason = died(routine);
+        assert!(reason.starts_with("it did not say why"), "{reason}");
 
         // A panic returns no error at all, and is only ever in the log.
-        std::fs::write(
-            root.join("n.log"),
-            "p2pmux node: slow drain\nthread 'main' panicked at src/node.rs:1: assertion failed\n",
-        )
-        .expect("log file");
-        let reason = node_exit_reason(&descriptor).expect("the log's last word");
-        assert!(reason.starts_with("thread 'main' panicked"), "{reason}");
+        let panic = "\nthread 'main' (71) panicked at src/node.rs:1:2:\nassertion failed\n\
+                     note: run with `RUST_BACKTRACE=1` environment variable\n";
+        let reason = died(&format!("{routine}{panic}"));
         assert!(
-            reason.contains("n.log"),
-            "the log is worth naming: {reason}"
+            reason.starts_with("thread 'main' (71) panicked"),
+            "{reason}"
         );
+        assert!(reason.contains("assertion failed"), "{reason}");
+        assert!(!reason.contains("RUST_BACKTRACE"), "{reason}");
+
+        // One the node carried on from is not what ended it.
+        let reason = died(&format!("{panic}{routine}"));
+        assert!(reason.starts_with("it did not say why"), "{reason}");
 
         let _ = std::fs::remove_dir_all(&root);
     }
