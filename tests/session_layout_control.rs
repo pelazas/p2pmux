@@ -7,7 +7,7 @@ use p2pmux::{
     protocol::{
         AgentRoster, AgentRosterEntry, AgentRosterState, CreatePane, CreateTab, DeletePane,
         DeleteTab, Envelope, Join, LayoutRejectReason, LayoutRequest, MembershipRecord,
-        PROTOCOL_VERSION, PaneDescriptor, PaneReady, SplitAxis, envelope,
+        PROTOCOL_VERSION, PaneDescriptor, PaneReady, ProtocolError, SplitAxis, envelope,
     },
     screen::HostScreen,
     session::{
@@ -15,7 +15,7 @@ use p2pmux::{
         RosterStatus, SessionError, SharedLayoutHost, join_layout, layout_snapshot_from_state,
         pane_wire_id, subscribe_pane,
     },
-    transport::{ALPN, Transport},
+    transport::{ALPN, Transport, TransportError},
 };
 use prost::Message;
 use tokio::time::timeout;
@@ -33,6 +33,78 @@ async fn loopback_transport() -> Transport {
         .await
         .expect("loopback endpoint");
     Transport::from_endpoint(endpoint)
+}
+
+/// Issue #174: each side of a version mismatch used to be left guessing. The guest was told the
+/// host could not be reached, and the host was told nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_version_mismatch_is_named_on_both_sides() {
+    let host = HostSession::from_transport(loopback_transport().await).expect("host");
+    let coordinator = SharedLayoutHost::new(host, 24, 80).expect("shared host");
+    let dispatcher = coordinator
+        .incoming_dispatcher(coordinator.pane_server())
+        .expect("dispatcher");
+    let accepting = tokio::spawn(async move { dispatcher.accept_loop().await });
+
+    let old = loopback_transport().await;
+    for _ in 0..2 {
+        let connection = old
+            .connect(coordinator.ticket().endpoint_addr().clone())
+            .await
+            .expect("connect");
+        let (mut send, mut recv) = connection.open_bi().await.expect("stream");
+        let frame = Envelope {
+            version: PROTOCOL_VERSION - 1,
+            sender_peer_id: old.endpoint_id().as_bytes().to_vec(),
+            body: Some(envelope::Body::Join(Join::default())),
+        }
+        .encode_length_delimited_to_vec();
+        send.write_all(&frame).await.expect("write");
+        send.finish().expect("finish");
+        let _ = timeout(TEST_TIMEOUT, recv.read_to_end(1024)).await;
+        let closed = timeout(TEST_TIMEOUT, connection.closed())
+            .await
+            .expect("the host hangs up");
+        assert!(
+            closed
+                .to_string()
+                .contains(&format!("p2pmux protocol {PROTOCOL_VERSION}")),
+            "{closed}"
+        );
+    }
+    assert_eq!(
+        coordinator.take_refused_versions(),
+        [PROTOCOL_VERSION - 1],
+        "mentioned once, however often it dials"
+    );
+    accepting.abort();
+
+    // And from the other side: a host that gives the reason, and one that never learned to.
+    for (reason, named) in [("p2pmux protocol 11", true), ("", false)] {
+        let listening = loopback_transport().await;
+        let host = HostSession::from_transport(listening.clone()).expect("host");
+        let ticket = host.ticket().clone();
+        let hanging_up = tokio::spawn(async move {
+            let incoming = host.accept_incoming().await.expect("incoming");
+            let connection = incoming.await.expect("connection");
+            let (_send, mut recv) = connection.accept_bi().await.expect("stream");
+            let _ = recv.read_to_end(64 * 1024).await;
+            connection.close(0u8.into(), reason.as_bytes());
+            connection.closed().await;
+        });
+        let error = join_layout(loopback_transport().await, ticket)
+            .await
+            .err()
+            .expect("the join fails");
+        match error {
+            SessionError::Transport(TransportError::Protocol(
+                ProtocolError::UnsupportedVersion(11),
+            )) => assert!(named),
+            SessionError::HungUp => assert!(!named),
+            other => panic!("{reason:?}: {other}"),
+        }
+        hanging_up.await.expect("host");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -113,6 +113,14 @@ impl SharedControl {
         }
     }
 
+    /// The protocol versions of machines this session turned away for them.
+    pub(in crate::tui) fn take_refused_versions(&self) -> Vec<u32> {
+        match self {
+            Self::Host(host) => host.take_refused_versions(),
+            Self::Member(_) => Vec::new(),
+        }
+    }
+
     /// Whether a member's link died and its place is being kept. Only the coordinator knows.
     pub(in crate::tui) fn is_away(&self, peer_id: &[u8]) -> bool {
         match self {
