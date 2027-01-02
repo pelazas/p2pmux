@@ -1,7 +1,7 @@
 //! Authenticated Join/Welcome session handshakes over Iroh bi-streams.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     error::Error,
     fmt,
     future::Future,
@@ -40,9 +40,9 @@ use crate::{
         MAX_INPUT_BYTES, MarkPaneExited, MemberDescriptor, MemberKind as WireMemberKind,
         MembershipEvent, MembershipRecord, NewPanePosition as ProtocolNewPanePosition,
         PROTOCOL_VERSION, PaneDescriptor, PaneFailed, PaneReady, PaneReservation, PaneSubscribe,
-        Presence, PresenceRoster, ReleaseControl, RenamePane, RenameTab, SessionSnapshot,
-        SetPaneLock, SetSplitRatio, Snapshot, SplitAxis, TabDescriptor, TakeControl,
-        UpdatePaneGrids, Welcome, envelope,
+        Presence, PresenceRoster, ProtocolError, ReleaseControl, RenamePane, RenameTab,
+        SessionSnapshot, SetPaneLock, SetSplitRatio, Snapshot, SplitAxis, TabDescriptor,
+        TakeControl, UpdatePaneGrids, Welcome, envelope,
     },
     screen::ScreenFrame,
     ticket::{JoinTicket, TicketError},
@@ -2259,6 +2259,8 @@ pub enum SessionError {
     SessionLocked,
     MembershipRevoked,
     JoinRefused,
+    /// The host answered, and then closed the connection without a word.
+    HungUp,
     Coordinator(CoordinatorError),
 }
 
@@ -2289,6 +2291,7 @@ impl fmt::Display for SessionError {
                 formatter.write_str("the host removed this device from the session")
             }
             Self::JoinRefused => formatter.write_str("the session coordinator refused the join"),
+            Self::HungUp => formatter.write_str("the session host hung up without saying why"),
             Self::Coordinator(error) => write!(formatter, "layout coordinator error: {error}"),
         }
     }
@@ -2310,7 +2313,8 @@ impl Error for SessionError {
             | Self::SessionFull
             | Self::SessionLocked
             | Self::MembershipRevoked
-            | Self::JoinRefused => None,
+            | Self::JoinRefused
+            | Self::HungUp => None,
             Self::Coordinator(error) => Some(error),
         }
     }
@@ -2677,6 +2681,42 @@ pub struct SharedLayoutHost {
     /// Rejections this coordinator produced for requests it made itself,
     /// waiting for its own runtime to pick them up. See [`push_own_reject`].
     own_rejects: OwnRejectQueue,
+    /// Machines turned away for the p2pmux they run, for the runtime to mention.
+    refused_versions: Arc<Mutex<RefusedVersions>>,
+}
+
+/// Peers refused because they speak another protocol version, each mentioned once.
+#[derive(Default)]
+struct RefusedVersions {
+    /// A machine that is refused dials again and again.
+    seen: BTreeSet<EndpointId>,
+    unread: Vec<u32>,
+}
+
+/// What a host says as it closes the connection of a peer on another protocol version.
+///
+/// A close reason rather than a frame: a frame carries the version that makes it unreadable.
+const PROTOCOL_CLOSE_REASON: &str = "p2pmux protocol ";
+
+/// What the host's close says about a join that failed, when it says more than the failure.
+///
+/// Issue #174: a host on another protocol version closes the connection, and that read as a
+/// host that could not be reached. One that never learned to give a reason still proves, by
+/// closing, that it was reached.
+fn hung_up(connection: &Connection) -> Option<SessionError> {
+    let Some(ConnectionError::ApplicationClosed(close)) = connection.close_reason() else {
+        return None;
+    };
+    if close.error_code != VarInt::from_u32(0) {
+        return None;
+    }
+    let reason = std::str::from_utf8(&close.reason).ok()?;
+    if let Some(theirs) = reason.strip_prefix(PROTOCOL_CLOSE_REASON) {
+        return Some(SessionError::Transport(TransportError::Protocol(
+            ProtocolError::UnsupportedVersion(theirs.parse().ok()?),
+        )));
+    }
+    reason.is_empty().then_some(SessionError::HungUp)
 }
 
 /// Invitations received but not yet decided about. See
@@ -3198,6 +3238,7 @@ impl SharedLayoutHost {
             pane_server,
             fleet_invites: FleetInviteQueue::default(),
             own_rejects: OwnRejectQueue::default(),
+            refused_versions: Arc::default(),
             coordinator: Arc::new(Mutex::new(coordinator)),
             peers: Arc::new(Mutex::new(BTreeMap::new())),
             reservation_timeout,
@@ -3240,6 +3281,7 @@ impl SharedLayoutHost {
             pane_server,
             fleet_invites: FleetInviteQueue::default(),
             own_rejects: OwnRejectQueue::default(),
+            refused_versions: Arc::default(),
             coordinator: Arc::new(Mutex::new(coordinator)),
             peers: Arc::new(Mutex::new(BTreeMap::new())),
             reservation_timeout,
@@ -3670,6 +3712,26 @@ impl SharedLayoutHost {
             .lock()
             .map(|mut queue| std::mem::take(&mut *queue))
             .unwrap_or_default()
+    }
+
+    /// The protocol versions of machines turned away for theirs since this was last asked.
+    pub fn take_refused_versions(&self) -> Vec<u32> {
+        self.refused_versions
+            .lock()
+            .map(|mut refused| std::mem::take(&mut refused.unread))
+            .unwrap_or_default()
+    }
+
+    fn note_refused_version(&self, peer: EndpointId, version: u32) {
+        /// Anybody can dial, and each new name is remembered.
+        const MOST: usize = 64;
+        if let Ok(mut refused) = self.refused_versions.lock()
+            && refused.seen.len() < MOST
+            && refused.seen.insert(peer)
+        {
+            refused.unread.push(version);
+            crate::io_wait::pulse();
+        }
     }
 
     pub fn set_session_lock(&self, locked: bool) -> Result<bool, SessionError> {
@@ -4174,8 +4236,17 @@ impl IncomingDispatcher {
             }
         }
         .await;
-        if result.is_err() {
-            connection.close(0u8.into(), b"");
+        match &result {
+            Err(SessionError::Transport(TransportError::Protocol(
+                ProtocolError::UnsupportedVersion(theirs),
+            ))) => {
+                self.layout
+                    .note_refused_version(connection.remote_id(), *theirs);
+                let reason = format!("{PROTOCOL_CLOSE_REASON}{PROTOCOL_VERSION}");
+                connection.close(0u8.into(), reason.as_bytes());
+            }
+            Err(_) => connection.close(0u8.into(), b""),
+            Ok(()) => {}
         }
         result
     }
@@ -4603,10 +4674,15 @@ pub async fn join_layout_with_display_name_and_timeout(
     // every pane subscription, and any chance of this node going on to serve the session
     // itself -- and the only trace was panes reporting "Endpoint is closed" while the
     // takeover silently never happened.
-    if result.is_err() {
+    result.map_err(|error| {
+        // What the host said comes first: closing it from here would replace that.
+        let said = match &error {
+            SessionError::Transport(_) => hung_up(&connection),
+            _ => None,
+        };
         connection.close(0u8.into(), b"");
-    }
-    result
+        said.unwrap_or(error)
+    })
 }
 
 async fn layout_peer_writer_task<W>(

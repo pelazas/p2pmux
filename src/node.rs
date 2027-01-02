@@ -367,6 +367,14 @@ fn describe_join_failure(error: crate::session::SessionError) -> Box<dyn Error> 
         SessionError::Transport(TransportError::Protocol(ProtocolError::UnsupportedVersion(
             theirs,
         ))) => io::Error::other(unsupported_protocol_message(theirs)).into(),
+        // Hosts up to v0.1.18 close on a version they do not speak without naming theirs.
+        SessionError::HungUp => io::Error::other(format!(
+            "the session host answered, then hung up without saying why. Usually that is a \
+             p2pmux too old to share a session with this one, which speaks protocol {}. \
+             Upgrade p2pmux on the host and try again.",
+            crate::protocol::PROTOCOL_VERSION
+        ))
+        .into(),
         SessionError::Transport(_) | SessionError::TimedOut(_) => io::Error::other(
             "could not reach the session host: they may be offline or on a different network, \
              or the invite may be out of date. Ask for a fresh join code.",
@@ -3464,6 +3472,10 @@ mod tests {
             newer.contains("upgrade this one"),
             "here it is this machine that is behind: {newer}"
         );
+
+        // A host from before the reason was given.
+        let silent = describe_join_failure(crate::session::SessionError::HungUp).to_string();
+        assert!(silent.contains("Upgrade p2pmux on the host"), "{silent}");
 
         // Everything else about a transport is still a reachability question,
         // and burying a genuine one under a version story would be the same

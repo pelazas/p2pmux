@@ -635,6 +635,15 @@ impl SharedLayoutRuntime {
             self.reject_request_with_reason(reject.request_id, reject.reason);
             changed = true;
         }
+        for theirs in self.control.take_refused_versions() {
+            let whose = if theirs < crate::protocol::PROTOCOL_VERSION {
+                "its p2pmux is too old for this session"
+            } else {
+                "its p2pmux is newer than this one"
+            };
+            self.status = format!("turned a machine away: {whose} (protocol {theirs})");
+            changed = true;
+        }
         changed |= self.tick_failover()?;
         changed |= self.recheck_zoom()?;
         changed |= self.refresh_local_views();
