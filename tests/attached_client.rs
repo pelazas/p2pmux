@@ -89,6 +89,10 @@ struct OnATerminal {
 
 impl OnATerminal {
     fn run(home: &Path, args: &[&str]) -> Self {
+        Self::run_as("xterm-256color", home, args)
+    }
+
+    fn run_as(term: &str, home: &Path, args: &[&str]) -> Self {
         let pty = native_pty_system()
             .openpty(PtySize {
                 rows: 24,
@@ -101,6 +105,7 @@ impl OnATerminal {
         command.args(args);
         command.env("HOME", home);
         command.env("P2PMUX_TELEMETRY", "0");
+        command.env("TERM", term);
         for name in [
             "XDG_CONFIG_HOME",
             "XDG_STATE_HOME",
@@ -265,4 +270,20 @@ fn sigint_restores_the_terminal() {
 #[test]
 fn sighup_restores_the_terminal() {
     a_signal_restores_the_terminal("HUP", 1);
+}
+
+/// Issue #176: a terminal that cannot move its cursor was sent a full screen of escapes.
+#[test]
+fn a_dumb_terminal_is_told_so_instead_of_drawn_on() {
+    let home = temporary_home("dumb");
+    for args in [&["create", "--name", "box"][..], &["attach"], &[]] {
+        let mut client = OnATerminal::run_as("dumb", &home, args);
+        client.wait_for("TERM=dumb");
+        assert!(
+            !client.seen.contains('\u{1b}'),
+            "{args:?}: {:?}",
+            client.seen
+        );
+    }
+    fs::remove_dir_all(home).expect("remove home");
 }
