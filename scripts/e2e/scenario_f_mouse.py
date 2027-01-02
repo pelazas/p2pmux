@@ -25,7 +25,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from driver import Harness, diff_screens, mask_link_badge, p2pmux_pids, orphans_after  # noqa: E402
+from driver import Harness, diff_screens, p2pmux_pids, orphans_after  # noqa: E402
 
 UNICODE = "日本語 ABC 🙂🎉 café ĄŻ"
 
@@ -84,7 +84,7 @@ def run_once(index: int, verbose: bool) -> list[tuple[str, bool, str]]:
 
         check(
             "wheel scrolls p2pmux's own scrollback when the child does not report mouse",
-            scrolled != at_bottom,
+            scrolled.split("\n")[1:] != at_bottom.split("\n")[1:],
             "screen did not move on wheel-up",
         )
 
@@ -101,18 +101,16 @@ def run_once(index: int, verbose: bool) -> list[tuple[str, bool, str]]:
 
         host.wheel_down(20, 10, times=8)
         time.sleep(2.0)
-        # Masked: the tab bar's connectivity badge carries a live RTT, so an unmasked
-        # whole-screen comparison fails whenever the path jitters between the two
-        # snapshots -- a phantom failure that says nothing about scrollback.
+        # Without the tab bar. Its link badge and inbox count change on their own, the inbox
+        # with every agent on this machine, and say nothing about scrollback.
+        returned = host.snapshot().split("\n")[1:]
+        bottom = at_bottom.split("\n")[1:]
         check(
             "wheel-down returns exactly to the live bottom",
-            mask_link_badge(host.snapshot()) == mask_link_badge(at_bottom),
+            returned == bottom,
             "\n"
             + diff_screens(
-                "at bottom",
-                mask_link_badge(at_bottom),
-                "after scroll down",
-                mask_link_badge(host.snapshot()),
+                "at bottom", "\n".join(bottom), "after scroll down", "\n".join(returned)
             ),
         )
 

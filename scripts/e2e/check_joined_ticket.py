@@ -1,16 +1,12 @@
 #!/usr/bin/env python3
-"""Issue #108: does the node keep a `joined_ticket` the CLI recorded, or eat it?
+"""Issue #108: does a node keep its `joined_ticket` when it saves its record?
 
-The reported symptom needs two machines and a sleeping one. The mechanism
-underneath does not. `open_home` starts a local session and *then* writes
-`descriptor.joined_ticket` into its record, while the node has been holding its
-own copy of that descriptor since it was launched -- one built from the
-bootstrap, where the field is `None`. Every later `store.write(descriptor)` in
-the node's loop (a role change, a peer-scan tick) puts the whole record back
-from that copy.
+The node holds its own copy of the record, and puts the whole of it back every
+time something in it changes. The ticket a guest joined with is in that copy
+from the start, so it has to still be there after a save.
 
-So: start a session, stamp a ticket into its record the way `open_home` does,
-and watch whether it is still there a few seconds later.
+So: join a session, rename it on the host, which makes the guest's node save,
+and look at the ticket in the guest's record before and after.
 
 Run: python3 scripts/e2e/check_joined_ticket.py
 """
@@ -19,17 +15,16 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from driver import Harness, orphans_after, p2pmux_pids, session_store_dirs_for  # noqa: E402
+from driver import BINARY, Harness, orphans_after, p2pmux_pids, session_store_dirs_for  # noqa: E402
 
-COLS, ROWS = 100, 30
-TICKET = "p2pmux-test-ticket-for-issue-108"
-# Longer than the node's peer-scan interval, which is what does the rewriting.
+# Longer than the node's peer-scan interval, which saves the record too.
 WATCH_SECONDS = 25
 
 
@@ -43,7 +38,6 @@ def session_files(home: Path) -> list[Path]:
 
 
 def main() -> int:
-    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
     baseline = p2pmux_pids()
     failures = 0
 
@@ -54,41 +48,37 @@ def main() -> int:
         print(f"  {'PASS' if ok else 'FAIL'}  {name}" + (f"  -- {detail}" if detail else ""))
 
     with Harness("joined-ticket") as harness:
-        peer = harness.spawn(
-            "solo", ["create", "--name", "jt", "--session-name", "jt"],
-            cols=COLS, rows=ROWS, env=env,
-        )
-        peer.wait_ready(timeout=30)
-        time.sleep(2.0)
-
-        records = session_files(harness.home)
-        check("the session wrote a record", len(records) == 1,
+        _, ticket = harness.create_room("jthost")
+        guest_home = harness.home / "guest-jtguest"
+        harness.join_room("jtguest", ticket)
+        records = session_files(guest_home)
+        check("the guest wrote a record", len(records) == 1,
               f"found {[str(r) for r in records]}")
         if len(records) != 1:
             return 1
-        record = records[0]
 
-        # Exactly what `open_home` does after its rejoin fails.
-        data = json.loads(record.read_text())
-        data["joined_ticket"] = TICKET
-        record.write_text(json.dumps(data))
-        print(f"  stamped joined_ticket into {record.name}")
+        def record() -> dict:
+            return json.loads(records[0].read_text())
 
-        # Now let the node run. Any rewrite from its own stale copy loses it.
-        lost_after = None
-        for elapsed in range(WATCH_SECONDS):
-            time.sleep(1.0)
-            current = json.loads(record.read_text()).get("joined_ticket")
-            if current != TICKET:
-                lost_after = elapsed + 1
-                break
+        check("with the ticket it joined with", record().get("joined_ticket") == ticket)
 
-        check(
-            "the node leaves the recorded joined_ticket alone",
-            lost_after is None,
-            "still there after the whole watch" if lost_after is None
-            else f"erased after {lost_after}s -- the node put its own copy back",
+        renamed = subprocess.run(
+            [str(BINARY), "rename", "jthost", "jtrenamed"],
+            env={**os.environ, "HOME": str(harness.home), "P2PMUX_TELEMETRY": "0"},
+            capture_output=True, text=True, timeout=20,
         )
+        check("the host renames the session", renamed.returncode == 0, renamed.stderr.strip())
+        deadline = time.time() + 20
+        while time.time() < deadline and not record()["name"].startswith("jtrenamed"):
+            time.sleep(0.2)
+        check("and the guest saves the new name", record()["name"].startswith("jtrenamed"),
+              record()["name"])
+
+        kept = True
+        for _ in range(WATCH_SECONDS):
+            kept = kept and record().get("joined_ticket") == ticket
+            time.sleep(1.0)
+        check("the ticket is still there", kept)
 
     leaked = orphans_after(baseline)
     if leaked:
