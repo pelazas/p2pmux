@@ -19,6 +19,8 @@ pub(in crate::tui) struct SharedRemotePane {
     pub(in crate::tui) pending_control: bool,
     pub(in crate::tui) held_input: Vec<u8>,
     pub(in crate::tui) exited: bool,
+    /// Whether the pane's machine can send its scrollback.
+    pub(in crate::tui) serves_history: bool,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::tui) enum RemotePaneDrain {
@@ -108,6 +110,7 @@ impl SharedRemotePane {
             pending_control: false,
             held_input: Vec::new(),
             exited: false,
+            serves_history: false,
         }
     }
 
@@ -137,6 +140,7 @@ impl SharedRemotePane {
         loop {
             match self.pane.events.try_recv() {
                 Ok(GuestEvent::ScreenSnapshot(snapshot)) => {
+                    self.serves_history = snapshot.serves_history;
                     if self
                         .screen
                         .apply_snapshot(snapshot.sequence, &snapshot.screen)

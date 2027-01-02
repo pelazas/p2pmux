@@ -21,7 +21,7 @@ use iroh::{
 };
 use prost::Message as _;
 use tokio::{
-    sync::{broadcast, mpsc, watch},
+    sync::{broadcast, mpsc, oneshot, watch},
     time::timeout,
 };
 
@@ -35,16 +35,16 @@ use crate::{
     ledger::{IntentSigner, LedgerVerifier, LedgerWriter, verify_intent},
     protocol::{
         AgentRoster, ControlLease, CoordinatorChangeRecord, CreatePane, CreateTab, DeletePane,
-        DeleteTab, Delta, Envelope, Input, Join, LayoutCommit, LayoutNode, LayoutReject,
-        LayoutRejectReason, LayoutRequest, LayoutSplit, LayoutState, LedgerEntryKind,
-        MAX_INPUT_BYTES, MarkPaneExited, MemberDescriptor, MemberKind as WireMemberKind,
-        MembershipEvent, MembershipRecord, NewPanePosition as ProtocolNewPanePosition,
-        PROTOCOL_VERSION, PaneDescriptor, PaneFailed, PaneReady, PaneReservation, PaneSubscribe,
-        Presence, PresenceRoster, ProtocolError, ReleaseControl, RenamePane, RenameTab,
-        SessionSnapshot, SetPaneLock, SetSplitRatio, Snapshot, SplitAxis, TabDescriptor,
-        TakeControl, UpdatePaneGrids, Welcome, envelope,
+        DeleteTab, Delta, Envelope, HistoryPage, HistoryRequest, Input, Join, LayoutCommit,
+        LayoutNode, LayoutReject, LayoutRejectReason, LayoutRequest, LayoutSplit, LayoutState,
+        LedgerEntryKind, MAX_INPUT_BYTES, MarkPaneExited, MemberDescriptor,
+        MemberKind as WireMemberKind, MembershipEvent, MembershipRecord,
+        NewPanePosition as ProtocolNewPanePosition, PROTOCOL_VERSION, PaneDescriptor, PaneFailed,
+        PaneReady, PaneReservation, PaneSubscribe, Presence, PresenceRoster, ProtocolError,
+        ReleaseControl, RenamePane, RenameTab, SessionSnapshot, SetPaneLock, SetSplitRatio,
+        Snapshot, SplitAxis, TabDescriptor, TakeControl, UpdatePaneGrids, Welcome, envelope,
     },
-    screen::ScreenFrame,
+    screen::{FrozenHistory, ScreenFrame},
     ticket::{JoinTicket, TicketError},
     transport::{CONNECT_TIMEOUT, HANDSHAKE_TIMEOUT, Transport, TransportError},
 };
@@ -1738,6 +1738,10 @@ pub enum HostControlEvent {
     ReleaseControl {
         peer_id: Vec<u8>,
     },
+    /// Somebody is scrolling back through this pane from another machine.
+    ReadHistory {
+        reply: oneshot::Sender<Box<FrozenHistory>>,
+    },
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -1846,6 +1850,136 @@ impl GuestPane {
         if self.close_transport {
             self.transport.close().await;
         }
+    }
+}
+
+impl GuestPane {
+    /// Where to read this pane's scrollback from.
+    pub(crate) fn history_pages(&self) -> HistoryPages {
+        HistoryPages {
+            transport: self.transport.clone(),
+            connection: self.connection.clone(),
+            peer_id: self.controls.peer_id.clone(),
+            pane_id: self.pane_id.clone(),
+            host_peer_id: self.host_peer_id.clone(),
+        }
+    }
+}
+
+/// A pane on another machine whose history can be asked for.
+pub(crate) struct HistoryPages {
+    transport: Transport,
+    connection: Connection,
+    peer_id: Vec<u8>,
+    pane_id: Vec<u8>,
+    host_peer_id: Vec<u8>,
+}
+
+impl HistoryPages {
+    /// Start one look back through it, with the newest `rows` rows on their way.
+    pub(crate) fn fetch(self, rows: u64) -> RemoteHistory {
+        let (wanted, wanted_rx) = watch::channel(rows);
+        let (pages_tx, pages) = mpsc::channel(4);
+        let task = tokio::spawn(async move {
+            // However it ends, the node finds out by the channel closing.
+            let _ = self.read(wanted_rx, pages_tx).await;
+            crate::io_wait::pulse();
+        });
+        RemoteHistory {
+            wanted,
+            pages,
+            task,
+        }
+    }
+
+    async fn read(
+        self,
+        mut wanted: watch::Receiver<u64>,
+        pages: mpsc::Sender<HistoryPage>,
+    ) -> Result<(), SessionError> {
+        let (mut writer, mut reader) = self.transport.open_framed_bi(&self.connection).await?;
+        let mut received = 0;
+        // The pane's visible rows and its scrollback, once the first page has said.
+        let mut size = None;
+        let lacks = |rows: u64, received: u64, size: Option<(u64, u64)>| {
+            size.is_none_or(|(visible, total)| received < visible.saturating_add(rows.min(total)))
+        };
+        loop {
+            let rows = *wanted.borrow_and_update();
+            // Pages run past what was asked for, so this may be here already, and then the host
+            // has nothing to answer with.
+            if lacks(rows, received, size) {
+                writer
+                    .write_next(&Envelope {
+                        version: PROTOCOL_VERSION,
+                        sender_peer_id: self.peer_id.clone(),
+                        body: Some(envelope::Body::HistoryRequest(HistoryRequest {
+                            pane_id: self.pane_id.clone(),
+                            rows,
+                        })),
+                    })
+                    .await?;
+            }
+            while lacks(rows, received, size) {
+                let Some(envelope) = reader.read_next().await? else {
+                    return Ok(());
+                };
+                let page = match envelope.body {
+                    Some(envelope::Body::HistoryPage(page))
+                        if envelope.sender_peer_id == self.host_peer_id
+                            && page.pane_id == self.pane_id
+                            && !page.rows.is_empty() =>
+                    {
+                        page
+                    }
+                    _ => return Err(SessionError::InvalidPostWelcome),
+                };
+                received += page.rows.len() as u64;
+                size.get_or_insert((u64::from(page.grid_rows), page.total_rows));
+                if pages.send(page).await.is_err() {
+                    return Ok(());
+                }
+                crate::io_wait::pulse();
+            }
+            if !lacks(u64::MAX, received, size) || wanted.changed().await.is_err() {
+                return Ok(());
+            }
+        }
+    }
+}
+
+/// One look back through a pane on another machine. Dropping it ends it on both.
+pub(crate) struct RemoteHistory {
+    wanted: watch::Sender<u64>,
+    pages: mpsc::Receiver<HistoryPage>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl RemoteHistory {
+    /// Have the newest `rows` rows sent, unless what was asked for already is within `slack`.
+    pub(crate) fn want(&self, rows: u64, slack: u64) {
+        self.wanted.send_if_modified(|wanted| {
+            let further = rows > wanted.saturating_add(slack);
+            if further {
+                *wanted = rows;
+            }
+            further
+        });
+    }
+
+    pub(crate) fn next_page(&mut self) -> Option<HistoryPage> {
+        self.pages.try_recv().ok()
+    }
+
+    /// Whether no more will come: the host has sent everything, or is gone.
+    pub(crate) fn ended(&self) -> bool {
+        self.pages.is_closed() && self.pages.is_empty()
+    }
+}
+
+impl Drop for RemoteHistory {
+    fn drop(&mut self) {
+        self.task.abort();
     }
 }
 
@@ -2501,6 +2635,7 @@ impl HostSession {
                 pane.screen_rx,
                 pane.pane_id.clone(),
                 pane.host_peer_id.clone(),
+                false,
             ));
             let (control_writer, control_reader) =
                 match self.transport.open_framed_bi(&connection).await {
@@ -5192,6 +5327,7 @@ async fn serve_direct_pane_streams(
         pane.screen_rx,
         pane.pane_id.clone(),
         pane.host_peer_id.clone(),
+        true,
     ));
     let (lease_writer, _) = match transport.open_framed_bi(connection).await {
         Ok(streams) => streams,
@@ -5212,14 +5348,27 @@ async fn serve_direct_pane_streams(
         let (_, control_reader) = control_transport
             .accept_framed_bi_when_ready(&control_connection)
             .await?;
-        control_reader_task(
-            control_reader,
-            remote_peer_id,
-            pane.pane_id,
-            pane.control_tx,
-            Some(active),
-        )
-        .await
+        // A guest's first stream is the one it types on. Any after that are it scrolling back.
+        tokio::select! {
+            result = control_reader_task(
+                control_reader,
+                remote_peer_id.clone(),
+                pane.pane_id.clone(),
+                pane.control_tx.clone(),
+                Some(active.clone()),
+            ) => result,
+            result = serve_histories(
+                &control_transport,
+                &control_connection,
+                HistoryReader {
+                    guest_peer_id: &remote_peer_id,
+                    host_peer_id: &pane.host_peer_id,
+                    pane_id: &pane.pane_id,
+                    control_tx: &pane.control_tx,
+                    active: &active,
+                },
+            ) => result,
+        }
     });
     let mut screen_task = screen_task;
     let mut lease_task = lease_task;
@@ -5233,6 +5382,84 @@ async fn serve_direct_pane_streams(
     lease_task.abort();
     control_task.abort();
     result
+}
+
+/// About how much of a pane's history goes in one page: a few hundred rows, so the first is
+/// there quickly and live output is never stuck behind a long one.
+const HISTORY_PAGE_BYTES: usize = 32 * 1024;
+
+/// Who is reading which pane's history.
+#[derive(Clone, Copy)]
+struct HistoryReader<'a> {
+    guest_peer_id: &'a [u8],
+    host_peer_id: &'a [u8],
+    pane_id: &'a [u8],
+    control_tx: &'a mpsc::Sender<HostControlEvent>,
+    active: &'a AtomicBool,
+}
+
+/// Answer one guest's requests to scroll back in one pane, until its connection ends.
+///
+/// One stream at a time, so a guest holds at most one copy of a pane's history here. One that
+/// goes wrong ends that look back and nothing else.
+async fn serve_histories(
+    transport: &Transport,
+    connection: &Connection,
+    reader: HistoryReader<'_>,
+) -> Result<(), SessionError> {
+    loop {
+        let (writer, requests) = transport.accept_framed_bi_when_ready(connection).await?;
+        let _ = serve_history(writer, requests, reader).await;
+    }
+}
+
+async fn serve_history(
+    mut writer: crate::transport::FrameWriter,
+    mut requests: crate::transport::FrameReader,
+    reader: HistoryReader<'_>,
+) -> Result<(), SessionError> {
+    writer.yield_to_other_streams();
+    let mut history: Option<Box<FrozenHistory>> = None;
+    let mut sent = 0;
+    while let Some(envelope) = requests.read_next().await? {
+        let rows = match envelope.body {
+            Some(envelope::Body::HistoryRequest(request))
+                if envelope.sender_peer_id == reader.guest_peer_id
+                    && request.pane_id == reader.pane_id
+                    && reader.active.load(Ordering::Acquire) =>
+            {
+                request.rows
+            }
+            _ => return Err(SessionError::InvalidPostWelcome),
+        };
+        let history = match &mut history {
+            Some(history) => history,
+            None => {
+                let (reply, frozen) = oneshot::channel();
+                reader
+                    .control_tx
+                    .send(HostControlEvent::ReadHistory { reply })
+                    .await
+                    .map_err(|_| SessionError::PeerTask)?;
+                crate::io_wait::pulse();
+                history.insert(frozen.await.map_err(|_| SessionError::PeerTask)?)
+            }
+        };
+        let visible = history.all_rows() - history.total_rows();
+        let target = visible + rows.min(history.total_rows());
+        while (sent as u64) < target {
+            let page = history.page(reader.pane_id, sent, HISTORY_PAGE_BYTES);
+            sent += page.rows.len();
+            writer
+                .write_next(&Envelope {
+                    version: PROTOCOL_VERSION,
+                    sender_peer_id: reader.host_peer_id.to_vec(),
+                    body: Some(envelope::Body::HistoryPage(page)),
+                })
+                .await?;
+        }
+    }
+    Ok(())
 }
 
 /// How often a caught-up guest is handed a full snapshot anyway.
@@ -5259,9 +5486,17 @@ async fn screen_writer_task(
     mut screen_rx: watch::Receiver<ScreenFrame>,
     pane_id: Vec<u8>,
     host_peer_id: Vec<u8>,
+    serves_history: bool,
 ) -> Result<(), SessionError> {
     let initial = screen_rx.borrow().clone();
-    write_snapshot(&mut writer, &pane_id, &host_peer_id, &initial).await?;
+    write_snapshot(
+        &mut writer,
+        &pane_id,
+        &host_peer_id,
+        &initial,
+        serves_history,
+    )
+    .await?;
     let mut last_sent_sequence = initial.sequence;
     let mut wait = SCREEN_RESYNC_INTERVAL;
     let resync = tokio::time::sleep(wait);
@@ -5276,7 +5511,7 @@ async fn screen_writer_task(
                 }
                 let frame = screen_rx.borrow_and_update().clone();
                 if screen_send_plan(last_sent_sequence, &frame, false) == ScreenSendPlan::Snapshot {
-                    write_snapshot(&mut writer, &pane_id, &host_peer_id, &frame).await?;
+                    write_snapshot(&mut writer, &pane_id, &host_peer_id, &frame, serves_history).await?;
                 } else {
                     writer.write_next(&Envelope {
                         version: PROTOCOL_VERSION,
@@ -5298,7 +5533,7 @@ async fn screen_writer_task(
                 resync.as_mut().reset(tokio::time::Instant::now() + wait);
                 let frame = screen_rx.borrow().clone();
                 if screen_send_plan(last_sent_sequence, &frame, true) == ScreenSendPlan::Snapshot {
-                    write_snapshot(&mut writer, &pane_id, &host_peer_id, &frame).await?;
+                    write_snapshot(&mut writer, &pane_id, &host_peer_id, &frame, serves_history).await?;
                 }
                 last_sent_sequence = frame.sequence;
             }
@@ -5311,6 +5546,7 @@ async fn write_snapshot(
     pane_id: &[u8],
     host_peer_id: &[u8],
     frame: &ScreenFrame,
+    serves_history: bool,
 ) -> Result<(), SessionError> {
     writer
         .write_next(&Envelope {
@@ -5322,6 +5558,7 @@ async fn write_snapshot(
                 sequence: frame.sequence,
                 screen: frame.snapshot.to_vec(),
                 kitty_keyboard_active: frame.kitty_keyboard_active,
+                serves_history,
             })),
         })
         .await
@@ -5779,7 +6016,6 @@ mod control_queue_tests {
 
     use super::*;
     use crate::protocol::{AgentRosterEntry, AgentRosterState};
-    use tokio::sync::oneshot;
 
     async fn loopback_transport() -> Transport {
         let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
