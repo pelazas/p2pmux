@@ -937,6 +937,8 @@ fn run_socket_loop(
                                     ) {
                                         Ok(attached) => {
                                             client = Some(attached);
+                                            // What rang with nobody here is not news now.
+                                            let _ = node.runtime.take_bell();
                                             if tether == Tether::UntilFirstAttach {
                                                 tether = Tether::Detached;
                                             }
@@ -2208,6 +2210,7 @@ fn queue_snapshot(
 
 #[derive(Default)]
 struct AttachmentPublishState {
+    last_bell: Option<Instant>,
     layout: Option<crate::layout::LayoutSnapshot>,
     leases: Option<Vec<PaneLeaseSnapshot>>,
     rosters: Option<Vec<AgentOverlaySnapshotRow>>,
@@ -2235,6 +2238,13 @@ struct AttachmentPublishState {
 }
 
 impl AttachmentPublishState {
+    /// A program that rings without stopping is heard as one that rings now and then.
+    fn bell_due(&self, now: Instant) -> bool {
+        const BETWEEN_BELLS: Duration = Duration::from_millis(250);
+        self.last_bell
+            .is_none_or(|last| now.duration_since(last) >= BETWEEN_BELLS)
+    }
+
     fn arm_target_urgency(&mut self, pane_id: u64, now: Instant) {
         self.target_urgency = Some((pane_id, now + TARGET_SCREEN_URGENCY_TTL));
     }
@@ -2267,7 +2277,7 @@ impl AttachmentPublishState {
 }
 
 fn queue_updates(
-    node: &SharedLayoutNode,
+    node: &mut SharedLayoutNode,
     publish: &mut AttachmentPublishState,
     _drain_elapsed: Duration,
     now: Instant,
@@ -2417,6 +2427,21 @@ fn queue_updates(
         publish.focus = Some(focus);
         published = true;
     }
+    if node.runtime.take_bell() && publish.bell_due(now) {
+        if !queue_update(
+            writer,
+            publish,
+            NodeMessage::Screens {
+                screens: Vec::new(),
+                perf_id: None,
+                bell: true,
+            },
+        )? {
+            return Ok(published);
+        }
+        publish.last_bell = Some(now);
+        published = true;
+    }
     let frames = pane_screen_updates(screens, &publish.screen_sequences, |pane_id| {
         node.node_remote_snapshot(pane_id)
     });
@@ -2436,6 +2461,7 @@ fn queue_updates(
         NodeMessage::Screens {
             screens: frames.clone(),
             perf_id,
+            bell: false,
         },
     )? {
         return Ok(published);
@@ -3191,6 +3217,7 @@ mod tests {
                 NodeMessage::Screens {
                     screens: vec![],
                     perf_id: None,
+                    bell: false,
                 },
                 false,
             ),

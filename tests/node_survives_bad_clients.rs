@@ -322,6 +322,39 @@ fn a_session_outlives_every_kind_of_bad_local_client() {
     assert!(fixture.running());
 }
 
+/// Issue #167: a program in a pane rang the bell, and nobody's terminal ever heard it.
+#[test]
+fn a_bell_in_a_pane_reaches_the_client_once() {
+    let fixture = Fixture::start("bell");
+    let (mut stream, mut reader, _) = attach(&fixture.socket);
+    receive_until_snapshot(&mut reader);
+    send(
+        &mut stream,
+        &ClientMessage::Input {
+            bytes: b"printf 'RA\\aNG'; printf '\\033]2;title\\a'; echo DO''NE\r".to_vec(),
+            pane_id: Some(1),
+            perf_id: None,
+        },
+    );
+    receive_until(&mut reader, "bell", |message| {
+        matches!(message, NodeMessage::Screens { bell: true, .. })
+    });
+    // The BEL that ends a title is not one, and the same bell is not reported again.
+    std::thread::sleep(Duration::from_millis(500));
+    send(
+        &mut stream,
+        &ClientMessage::Input {
+            bytes: b"echo quiet\r".to_vec(),
+            pane_id: Some(1),
+            perf_id: None,
+        },
+    );
+    let NodeMessage::Screens { bell, .. } = receive_until_screens(&mut reader) else {
+        unreachable!();
+    };
+    assert!(!bell);
+}
+
 /// The shape that ends sessions on a developer's machine: a p2pmux started with
 /// a sandbox `HOME` -- every e2e scenario, every probe script -- sweeping the
 /// socket directory, which `HOME` does not move. It has no record of the

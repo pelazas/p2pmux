@@ -628,7 +628,13 @@ pub fn run_on(
                     NodeMessage::Screens {
                         screens: next_screens,
                         perf_id,
+                        bell,
                     } => {
+                        if bell {
+                            let mut stdout = io::stdout();
+                            stdout.write_all(b"\x07")?;
+                            stdout.flush()?;
+                        }
                         let view = tui.as_mut().ok_or_else(|| {
                             io::Error::other("screens received before attachment snapshot")
                         })?;
