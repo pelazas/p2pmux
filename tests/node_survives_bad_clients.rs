@@ -116,6 +116,29 @@ impl Fixture {
     }
 }
 
+/// Issue #168: a node told to stop went without a word, and its client then quoted an unrelated
+/// line of the log as the reason.
+#[test]
+fn a_node_stopped_by_a_signal_says_so_and_cleans_up() {
+    let mut fixture = Fixture::start("stopped-by-signal");
+    let killed = Command::new("kill")
+        .args(["-TERM", &fixture.node.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+
+    let deadline = Instant::now() + RECEIVE_TIMEOUT;
+    while fixture.running() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let status = fixture.node.try_wait().unwrap().expect("the node stopped");
+    assert!(!status.success(), "{status}");
+    let reason = std::fs::read_to_string(fixture.socket.with_extension("error"))
+        .expect("a reason beside the socket");
+    assert_eq!(reason, "stopped by signal TERM");
+    assert!(!fixture.socket.exists(), "it left its socket behind");
+}
+
 #[test]
 fn an_unattached_interactive_node_stops_with_its_launcher() {
     let mut launcher = Command::new("sleep")

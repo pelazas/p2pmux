@@ -212,7 +212,8 @@ minutes its panes are removed. A guest that leaves on purpose takes its panes wi
 ### When the session itself ends
 
 A session that stops while you are in it drops you back to your shell with `p2pmux node ended`,
-followed by whatever the node had to say for itself, such as `box ended the session`. The node has no terminal of its own, so it
+followed by whatever the node had to say for itself, such as `box ended the session`. One that nobody
+asked to end exits with status 1. The node has no terminal of its own, so it
 keeps a log beside its socket: `/tmp/p2pmux-$(id -u)/<id>.log` on macOS and `$XDG_RUNTIME_DIR`
 otherwise. That is where a longer story is. A session you end yourself takes the log with
 it; one that ended on its own leaves it for you.

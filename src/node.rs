@@ -14,7 +14,10 @@ use std::{
         fs::OpenOptionsExt,
         net::{UnixListener, UnixStream},
     },
-    sync::{Arc, Condvar, Mutex},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicI32, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -722,6 +725,61 @@ fn other_session_names(
         .collect())
 }
 
+/// Beside the socket, why a session ended when somebody asked it to.
+pub(crate) const ENDED_EXTENSION: &str = "ended";
+
+fn leave_reason(descriptor: &SessionDescriptor, extension: &str, reason: &str) {
+    let _ = fs::write(descriptor.socket_path.with_extension(extension), reason);
+}
+
+/// A signal asking this node to stop.
+///
+/// Its default is to end the process on the spot. The shells went with it all the same, but
+/// nobody in the session was told: guests waited five minutes for a host that was not coming
+/// back, and the terminal it was open in had no reason to give.
+#[derive(Clone, Default)]
+struct StopSignal(Arc<AtomicI32>);
+
+impl StopSignal {
+    /// A second signal ends the process at once, in case the first one cannot be acted on.
+    fn catch() -> Self {
+        use tokio::signal::unix::{SignalKind, signal};
+        let stop = Self::default();
+        let (Ok(mut terminate), Ok(mut interrupt), Ok(mut hangup)) = (
+            signal(SignalKind::terminate()),
+            signal(SignalKind::interrupt()),
+            signal(SignalKind::hangup()),
+        ) else {
+            return stop;
+        };
+        let seen = stop.clone();
+        tokio::spawn(async move {
+            loop {
+                let kind = tokio::select! {
+                    _ = terminate.recv() => SignalKind::terminate(),
+                    _ = interrupt.recv() => SignalKind::interrupt(),
+                    _ = hangup.recv() => SignalKind::hangup(),
+                };
+                let number = kind.as_raw_value();
+                if seen.0.swap(number, Ordering::AcqRel) != 0 {
+                    std::process::exit(128 + number);
+                }
+                crate::io_wait::pulse();
+            }
+        });
+        stop
+    }
+
+    fn received(&self) -> Option<&'static str> {
+        match self.0.load(Ordering::Acquire) {
+            0 => None,
+            libc::SIGINT => Some("INT"),
+            libc::SIGHUP => Some("HUP"),
+            _ => Some("TERM"),
+        }
+    }
+}
+
 fn run_socket_loop(
     node: &mut SharedLayoutNode,
     listener: UnixListener,
@@ -752,7 +810,16 @@ fn run_socket_loop(
     // Before any pane can print. The reader thread's pulse is a no-op until this.
     crate::io_wait::enable();
     let wake = crate::io_wait::reader()?;
+    let stop = StopSignal::catch();
     loop {
+        if let Some(name) = stop.received() {
+            let reason = format!("stopped by signal {name}");
+            // Before the socket closes, which is when the client goes looking for a reason.
+            if client.is_some() {
+                leave_reason(descriptor, "error", &reason);
+            }
+            return Err(io::Error::other(reason));
+        }
         let mut shutdown = false;
         let mut did_work = false;
         // Set when the name clients are drawing changed, so this turn's snapshot
@@ -834,6 +901,13 @@ fn run_socket_loop(
                                         reader.get_mut(),
                                         &NodeMessage::ShutdownAck { generation },
                                     );
+                                    if client.is_some() {
+                                        leave_reason(
+                                            descriptor,
+                                            ENDED_EXTENSION,
+                                            "it was ended from another terminal",
+                                        );
+                                    }
                                     shutdown = true;
                                     break;
                                 }
@@ -1351,7 +1425,7 @@ fn run_socket_loop(
             // Before the socket closes, which is when the client goes looking
             // for a reason.
             if client.is_some() {
-                let _ = fs::write(descriptor.socket_path.with_extension("error"), reason);
+                leave_reason(descriptor, ENDED_EXTENSION, reason);
             }
             shutdown = true;
         }
