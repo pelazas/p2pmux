@@ -33,6 +33,7 @@ No protocol change: the wire pin stays 12.
 
 - A tab bar with too many tabs counts the hidden ones and keeps the link badge (#171).
 - A bell in a pane on this machine rings your terminal (#167).
+- Selecting text survives somebody joining, and other updates that move nothing.
 - A program that turns off arrow keys from the wheel stops getting them (#215).
 - Panes set `COLORTERM=truecolor` (#176).
 
