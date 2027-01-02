@@ -24,6 +24,8 @@ No protocol change: the wire pin stays 12.
 - A peer that has stopped answering is shown as `no reply 9s`, and its panes as not responding,
   instead of a live link for another half minute (#154).
 - Joining works in the first seconds of a session (#166).
+- A guest on a machine that is in a fleet no longer loses its connection once, just after joining. The
+  host needs this version.
 - A session that ends without being asked to says why: the signal, or the crash. It no longer quotes
   an unrelated log line, and p2pmux exits with status 1 (#168).
 - Two versions that cannot share a session are told so on both sides (#174).
