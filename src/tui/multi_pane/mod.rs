@@ -569,6 +569,7 @@ impl MultiPaneTui {
                 (pane.pane_id, state)
             })
             .collect();
+        let selection_holds = self.selection_survives(&snapshot);
         self.snapshot = snapshot;
         self.prior_agent_states
             .retain(|pane_id, _| self.snapshot.panes.contains_key(pane_id));
@@ -579,9 +580,35 @@ impl MultiPaneTui {
         self.unread_agent_panes
             .retain(|pane_id| self.snapshot.panes.contains_key(pane_id));
         self.cancel_resize_drag();
-        self.clear_selection();
+        if !selection_holds {
+            self.clear_selection();
+        }
         self.repair_selection();
         Ok(())
+    }
+
+    /// Whether the selected cells are still where they were under `next`.
+    ///
+    /// Most updates move nothing: somebody joins, a pane is renamed, this session's own relay
+    /// address arrives a few seconds in. Each of those used to drop a selection mid-drag.
+    fn selection_survives(&self, next: &LayoutSnapshot) -> bool {
+        let Some(selection) = &self.selection else {
+            return false;
+        };
+        let grid = |snapshot: &LayoutSnapshot| {
+            snapshot
+                .panes
+                .get(&selection.pane_id)
+                .map(|pane| (pane.grid_rows, pane.grid_cols))
+        };
+        grid(next).is_some()
+            && grid(next) == grid(&self.snapshot)
+            && self
+                .snapshot
+                .tabs
+                .iter()
+                .map(|tab| (tab.tab_id, &tab.root))
+                .eq(next.tabs.iter().map(|tab| (tab.tab_id, &tab.root)))
     }
 
     pub fn select_tab(&mut self, tab_id: TabId) -> Result<(), LayoutError> {
@@ -1075,7 +1102,7 @@ mod tests {
     }
 
     #[test]
-    fn higher_revision_snapshot_cancels_resize_preview_and_selection() {
+    fn a_layout_update_drops_a_selection_only_when_it_moves_something() {
         let mut tui = MultiPaneTui::new(split_layout()).expect("layout");
         let area = Rect::new(0, 0, 80, 24);
         assert!(tui.begin_resize_drag(39, 5, area));
@@ -1085,9 +1112,17 @@ mod tests {
         let mut newer = tui.snapshot().clone();
         newer.revision += 1;
 
-        tui.apply_snapshot(newer).expect("valid snapshot");
+        newer.members[0].display_name = String::from("renamed");
+        tui.apply_snapshot(newer.clone()).expect("valid snapshot");
         assert!(tui.resize_drag.is_none());
-        assert!(tui.selection().is_none());
+        assert!(tui.selection().is_some(), "nothing moved");
+        assert!(tui.selection_dragging, "and the drag goes on");
+
+        let selected = tui.selection().expect("selection").pane_id;
+        newer.revision += 1;
+        newer.panes.get_mut(&selected).expect("pane").grid_cols += 1;
+        tui.apply_snapshot(newer).expect("valid snapshot");
+        assert!(tui.selection().is_none(), "the pane was resized under it");
     }
 
     #[test]
