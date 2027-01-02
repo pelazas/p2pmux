@@ -57,9 +57,7 @@ pub use render::panes::{render_multi_pane, render_multi_pane_with_copy_feedback}
 pub use runtime::{RolePersist, SharedLayoutRuntime};
 pub(crate) use selection::{copy_base64_to_clipboard, copy_selection_to_clipboard};
 pub(crate) use share::share_copy_result;
-pub(crate) use snapshot::{
-    LocalScrollback, NodeLeaseSnapshots, NodeScreenSnapshot, NodeScreenSnapshots,
-};
+pub(crate) use snapshot::{NodeLeaseSnapshots, NodeScreenSnapshot, NodeScreenSnapshots};
 pub(crate) use state::selection_from_coordinates;
 pub(in crate::tui) use state::{
     AddMachinePrompt, Invite, ModalState, PaneTextSelection, RenamePrompt, RenameTarget,

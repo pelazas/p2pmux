@@ -1,16 +1,17 @@
 use p2pmux::protocol::{
     AgentRoster, AgentRosterEntry, AgentRosterState, ControlLease, CreatePane, CreateTab,
-    DeletePane, DeleteTab, Delta, Envelope, FleetInvite, Input, Join, LEDGER_HASH_BYTES,
-    LEDGER_SIGNATURE_BYTES, LayoutCommit, LayoutNode, LayoutReject, LayoutRejectReason,
-    LayoutRequest, LayoutSplit, LayoutState, LedgerEntry, LedgerEntryKind, MAX_AGENT_CWD_BYTES,
-    MAX_AGENT_KIND_BYTES, MAX_AGENT_ROSTER_ENTRIES, MAX_DELTA_BYTES, MAX_ENDPOINT_ADDR_BYTES,
-    MAX_ENVELOPE_BYTES, MAX_FLEET_TICKET_BYTES, MAX_FRAME_BYTES, MAX_INPUT_BYTES,
-    MAX_LEDGER_PAYLOAD_BYTES, MAX_PANE_ID_BYTES, MAX_PEER_ID_BYTES, MAX_PRESENCE_ENTRIES,
-    MAX_SESSION_ID_BYTES, MAX_SESSION_NAME_BYTES, MAX_SNAPSHOT_BYTES, MarkPaneExited,
-    MemberDescriptor, MemberKind, NewPanePosition, PROTOCOL_VERSION, PaneDescriptor, PaneFailed,
-    PaneGrid, PaneReady, PaneReservation, PaneSubscribe, Presence, PresenceRoster, ProtocolError,
-    SessionSnapshot, SetPaneLock, SetSplitRatio, Snapshot, SplitAxis, TabDescriptor, TakeControl,
-    UpdatePaneGrids, Welcome, decode_frame, encode_frame, envelope,
+    DeletePane, DeleteTab, Delta, Envelope, FleetInvite, HistoryPage, HistoryRequest, HistoryRow,
+    Input, Join, LEDGER_HASH_BYTES, LEDGER_SIGNATURE_BYTES, LayoutCommit, LayoutNode, LayoutReject,
+    LayoutRejectReason, LayoutRequest, LayoutSplit, LayoutState, LedgerEntry, LedgerEntryKind,
+    MAX_AGENT_CWD_BYTES, MAX_AGENT_KIND_BYTES, MAX_AGENT_ROSTER_ENTRIES, MAX_DELTA_BYTES,
+    MAX_ENDPOINT_ADDR_BYTES, MAX_ENVELOPE_BYTES, MAX_FLEET_TICKET_BYTES, MAX_FRAME_BYTES,
+    MAX_INPUT_BYTES, MAX_LEDGER_PAYLOAD_BYTES, MAX_PANE_ID_BYTES, MAX_PEER_ID_BYTES,
+    MAX_PRESENCE_ENTRIES, MAX_SESSION_ID_BYTES, MAX_SESSION_NAME_BYTES, MAX_SNAPSHOT_BYTES,
+    MarkPaneExited, MemberDescriptor, MemberKind, NewPanePosition, PROTOCOL_VERSION,
+    PaneDescriptor, PaneFailed, PaneGrid, PaneReady, PaneReservation, PaneSubscribe, Presence,
+    PresenceRoster, ProtocolError, SessionSnapshot, SetPaneLock, SetSplitRatio, Snapshot,
+    SplitAxis, TabDescriptor, TakeControl, UpdatePaneGrids, Welcome, decode_frame, encode_frame,
+    envelope,
 };
 use prost::Message;
 
@@ -266,6 +267,7 @@ fn envelope_exposes_each_v1_body() {
             sequence: u32::MAX as u64 + 4,
             screen: b"full screen".to_vec(),
             kitty_keyboard_active: false,
+            serves_history: false,
         })),
         envelope(envelope::Body::Delta(Delta {
             pane_id: b"pane-a".to_vec(),
@@ -399,6 +401,7 @@ fn sample_envelopes() -> Vec<Envelope> {
             sequence: 1,
             screen: b"full screen".to_vec(),
             kitty_keyboard_active: false,
+            serves_history: false,
         })),
         envelope(envelope::Body::Delta(Delta {
             pane_id: b"pane-a".to_vec(),
@@ -428,6 +431,7 @@ fn kitty_keyboard_flag_round_trips() {
             sequence: 1,
             screen: b"full screen".to_vec(),
             kitty_keyboard_active: true,
+            serves_history: false,
         })),
         envelope(envelope::Body::Delta(Delta {
             pane_id: b"pane-a".to_vec(),
@@ -1855,6 +1859,7 @@ fn decoder_rejects_oversize_declared_and_decoded_payloads() {
         sequence: 1,
         screen: vec![0; MAX_SNAPSHOT_BYTES + 1],
         kitty_keyboard_active: false,
+        serves_history: false,
     }));
     let mut snapshot_frame = Vec::new();
     oversized_snapshot
@@ -2009,6 +2014,7 @@ fn decoder_accepts_maximum_payloads() {
         sequence: 1,
         screen: vec![0; MAX_SNAPSHOT_BYTES],
         kitty_keyboard_active: false,
+        serves_history: false,
     }));
     let maximum_delta = envelope(envelope::Body::Delta(Delta {
         pane_id: b"pane-a".to_vec(),
@@ -2064,6 +2070,7 @@ fn encode_frame_rejects_invalid_envelopes() {
         sequence: 0,
         screen: Vec::new(),
         kitty_keyboard_active: false,
+        serves_history: false,
     }));
 
     let cases = vec![
@@ -2130,6 +2137,7 @@ fn encode_frame_rejects_invalid_envelopes() {
                 sequence: 1,
                 screen: vec![0; MAX_SNAPSHOT_BYTES + 1],
                 kitty_keyboard_active: false,
+                serves_history: false,
             })),
         ),
         (
@@ -2235,4 +2243,71 @@ fn encode_varint(mut value: u64) -> Vec<u8> {
             return encoded;
         }
     }
+}
+
+/// A guest from before remote scrollback reads the snapshot that offers it, and one from after
+/// reads the snapshot of a host that does not.
+#[test]
+fn offering_history_does_not_change_what_an_older_peer_reads() {
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    struct OlderSnapshot {
+        #[prost(bytes = "vec", tag = "1")]
+        pane_id: Vec<u8>,
+        #[prost(bytes = "vec", tag = "2")]
+        host_peer_id: Vec<u8>,
+        #[prost(uint64, tag = "3")]
+        sequence: u64,
+        #[prost(bytes = "vec", tag = "4")]
+        screen: Vec<u8>,
+        #[prost(bool, tag = "5")]
+        kitty_keyboard_active: bool,
+    }
+    let offered = Snapshot {
+        pane_id: b"pane".to_vec(),
+        host_peer_id: b"host".to_vec(),
+        sequence: 4,
+        screen: b"screen".to_vec(),
+        kitty_keyboard_active: true,
+        serves_history: true,
+    };
+    let older = OlderSnapshot::decode(offered.encode_to_vec().as_slice()).expect("older guest");
+    assert_eq!(
+        (older.sequence, older.screen.as_slice()),
+        (4, &b"screen"[..])
+    );
+    let read = Snapshot::decode(older.encode_to_vec().as_slice()).expect("older host");
+    assert_eq!(
+        read,
+        Snapshot {
+            serves_history: false,
+            ..offered
+        }
+    );
+}
+
+#[test]
+fn a_history_page_has_a_screen_of_a_sensible_size() {
+    let page = |grid_rows, grid_cols, cols| {
+        envelope(envelope::Body::HistoryPage(HistoryPage {
+            pane_id: b"pane".to_vec(),
+            total_rows: 9,
+            grid_rows,
+            grid_cols,
+            rows: vec![HistoryRow {
+                bytes: b"row".to_vec(),
+                wrapped: true,
+                cols,
+            }],
+        }))
+    };
+    let sent = page(24, 80, 132);
+    assert_eq!(decode_frame(&encode_frame(&sent).unwrap()).unwrap(), sent);
+    for (rows, cols, width) in [(0, 80, 0), (24, 0, 0), (70_000, 80, 0), (24, 80, 70_000)] {
+        assert!(encode_frame(&page(rows, cols, width)).is_err());
+    }
+    let request = envelope(envelope::Body::HistoryRequest(HistoryRequest {
+        pane_id: Vec::new(),
+        rows: 1,
+    }));
+    assert!(encode_frame(&request).is_err(), "a pane has to be named");
 }

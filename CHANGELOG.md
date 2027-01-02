@@ -35,6 +35,9 @@ No protocol change: the wire pin stays 12.
 - A bell in a pane on this machine rings your terminal (#167).
 - A program in a pane on this machine can copy to your clipboard with OSC 52, if you set
   `program_clipboard = true` under `[ui]` (#167).
+- Panes on another machine scroll back, and can be copied from, like your own (#185). Both machines
+  need this version. Anybody in a session can now read a pane's whole history, including lines from
+  before they joined.
 - The wheel scrolls back in a pane that is still printing, and a copy made there is of the lines on
   screen. The wheel did nothing until the output stopped, and the copy held newer lines.
 - Lines far back in a pane's history keep their own colours and no longer spill over the next line

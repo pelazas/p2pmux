@@ -13,6 +13,9 @@ pub const MAX_ENDPOINT_ADDR_BYTES: usize = 4096;
 pub const MAX_INPUT_BYTES: usize = 8 * 1024;
 pub const MAX_SNAPSHOT_BYTES: usize = 512 * 1024;
 pub const MAX_DELTA_BYTES: usize = 64 * 1024;
+/// The widest and tallest a pane in a [`HistoryPage`] may be. A guest draws rows on a screen of
+/// this size, so it is not left to whoever sent them.
+pub const MAX_HISTORY_GRID: u32 = 4_096;
 pub const MAX_AGENT_ROSTER_ENTRIES: usize = 32;
 /// One presence entry per admittable member. Kept in step with `crate::layout::MAX_MEMBERS`
 /// by a unit test rather than an import, so the wire limits stay readable in one place.
@@ -132,7 +135,7 @@ pub struct Envelope {
     pub sender_peer_id: Vec<u8>,
     #[prost(
         oneof = "envelope::Body",
-        tags = "10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29"
+        tags = "10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32"
     )]
     pub body: Option<envelope::Body>,
 }
@@ -182,6 +185,10 @@ pub mod envelope {
         FleetInvite(super::FleetInvite),
         #[prost(message, tag = "30")]
         DeclareKind(super::DeclareKind),
+        #[prost(message, tag = "31")]
+        HistoryRequest(super::HistoryRequest),
+        #[prost(message, tag = "32")]
+        HistoryPage(super::HistoryPage),
     }
 }
 
@@ -357,6 +364,54 @@ pub struct Snapshot {
     pub screen: Vec<u8>,
     #[prost(bool, tag = "5")]
     pub kitty_keyboard_active: bool,
+    /// Whether this host answers a [`HistoryRequest`].
+    ///
+    /// Said here because a subscription always starts with a snapshot, and a guest from before
+    /// this field skips it. A host from before it leaves it unset, and is never asked.
+    #[prost(bool, tag = "6")]
+    pub serves_history: bool,
+}
+
+/// Asks a pane's host for its scrollback, on a stream opened for one look back through it.
+///
+/// The host keeps the history as it was at the first request, for as long as the stream is open.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct HistoryRequest {
+    #[prost(bytes = "vec", tag = "1")]
+    pub pane_id: Vec<u8>,
+    /// How many rows of scrollback to have sent on this stream in all, counting earlier pages.
+    #[prost(uint64, tag = "2")]
+    pub rows: u64,
+}
+
+/// Part of a pane's history. The first page ends with the pane's visible rows, and each page
+/// after it holds the rows just before the last one's.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct HistoryPage {
+    #[prost(bytes = "vec", tag = "1")]
+    pub pane_id: Vec<u8>,
+    /// Rows of scrollback the host has, whether or not they are ever asked for.
+    #[prost(uint64, tag = "2")]
+    pub total_rows: u64,
+    #[prost(uint32, tag = "3")]
+    pub grid_rows: u32,
+    #[prost(uint32, tag = "4")]
+    pub grid_cols: u32,
+    /// Oldest first.
+    #[prost(message, repeated, tag = "5")]
+    pub rows: Vec<HistoryRow>,
+}
+
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct HistoryRow {
+    /// The bytes that draw the row, starting from default colours.
+    #[prost(bytes = "vec", tag = "1")]
+    pub bytes: Vec<u8>,
+    #[prost(bool, tag = "2")]
+    pub wrapped: bool,
+    /// How wide the pane was when the row was written, left out when that is how wide it is now.
+    #[prost(uint32, tag = "3")]
+    pub cols: u32,
 }
 
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -1350,6 +1405,24 @@ fn validate_envelope(envelope: &Envelope) -> Result<(), ProtocolError> {
         // `Unspecified` by the reader rather than tearing the connection down —
         // the same rule agent states follow, and for the same reason.
         envelope::Body::DeclareKind(_) => {}
+        envelope::Body::HistoryRequest(request) => {
+            validate_id(
+                "history_request.pane_id",
+                &request.pane_id,
+                MAX_PANE_ID_BYTES,
+            )?;
+        }
+        // The rows are bounded by the frame that carries them.
+        envelope::Body::HistoryPage(page) => {
+            validate_id("history_page.pane_id", &page.pane_id, MAX_PANE_ID_BYTES)?;
+            let side = 1..=MAX_HISTORY_GRID;
+            if !side.contains(&page.grid_rows)
+                || !side.contains(&page.grid_cols)
+                || page.rows.iter().any(|row| row.cols > MAX_HISTORY_GRID)
+            {
+                return Err(ProtocolError::InvalidLayout("history_page.grid"));
+            }
+        }
     }
 
     Ok(())

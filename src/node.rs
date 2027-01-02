@@ -25,12 +25,12 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    browse::{Browsing, PaneHistory},
     ctl::{self, CTL_PROTOCOL_PIN, CtlFromClient, CtlToClient},
     local_ipc::{
         AgentOverlaySnapshotRow, AttachmentGate, ClientMessage, NodeMessage, PaneLeaseSnapshot,
         PaneScreenSnapshot, PresenceRow, ScreenUpdate, SessionSummary,
     },
-    screen::FrozenHistory,
     session::{
         HostSession, LayoutControlEvent, SharedLayoutHost,
         join_layout_with_display_name_and_timeout, layout_snapshot_from_state,
@@ -114,20 +114,6 @@ const MEMORY_WARN_AT: u64 = 256 * 1024 * 1024;
 const _: () =
     assert!(TETHERED_MEMORY_CEILING < (crate::daemon::MEMORY_MAX_MB as u64) * 1024 * 1024);
 const _: () = assert!(MEMORY_WARN_AT < TETHERED_MEMORY_CEILING);
-const MAX_FROZEN_SCROLLBACK_SESSIONS: usize = 8;
-
-/// Why a scrollback query came back with nothing, in the words the footer will
-/// show — one per cause, because the person reading it is looking at exactly
-/// one pane and only one of these is true of it.
-///
-/// There is deliberately no string for a pane that simply has no history yet.
-/// Nothing has scrolled off a shell that has just started, the wheel has
-/// nowhere to go, and an error about remote panes and expired sessions is three
-/// guesses at a pane the node can see perfectly well.
-const SCROLLBACK_EXPIRED: &str = "that scrollback expired — scroll again";
-const SCROLLBACK_ALTERNATE_SCREEN: &str = "a full-screen program owns this pane";
-const SCROLLBACK_NOT_OURS: &str = "that pane's history is on another machine";
-
 /// The longest a footer notice may be and still leave room for the keys.
 ///
 /// The footer places a notice first and fits the keybinding hints into the
@@ -142,9 +128,13 @@ const SCROLLBACK_NOT_OURS: &str = "that pane's history is on another machine";
 const MAX_FOOTER_NOTICE_CHARS: usize = 80 - 17 - 2;
 // Bytes rather than characters, because `chars().count()` is not const. It is
 // the conservative direction: a multi-byte dash counts for three.
-const _: () = assert!(SCROLLBACK_EXPIRED.len() <= MAX_FOOTER_NOTICE_CHARS);
-const _: () = assert!(SCROLLBACK_ALTERNATE_SCREEN.len() <= MAX_FOOTER_NOTICE_CHARS);
-const _: () = assert!(SCROLLBACK_NOT_OURS.len() <= MAX_FOOTER_NOTICE_CHARS);
+const _: () = {
+    let mut index = 0;
+    while index < crate::browse::REASONS.len() {
+        assert!(crate::browse::REASONS[index].len() <= MAX_FOOTER_NOTICE_CHARS);
+        index += 1;
+    }
+};
 const OUTBOUND_QUEUE: usize = 64;
 
 fn selection_copy_reply(request_id: u64, selection: Result<Option<String>, ()>) -> NodeMessage {
@@ -154,7 +144,7 @@ fn selection_copy_reply(request_id: u64, selection: Result<Option<String>, ()>) 
         }
         Ok(Some(_)) => (None, Some("selection too large to copy".into())),
         Ok(None) => (None, None),
-        Err(()) => (None, Some(SCROLLBACK_EXPIRED.into())),
+        Err(()) => (None, Some(crate::browse::EXPIRED.into())),
     };
     NodeMessage::SelectionCopy {
         request_id,
@@ -803,9 +793,7 @@ fn run_socket_loop(
 ) -> io::Result<()> {
     let gate = AttachmentGate::default();
     let mut client: Option<AttachedClient> = None;
-    // The histories this client is scrolled back in, by id, with the pane each is of.
-    let mut frozen_scrollback = BTreeMap::<u64, (u64, Box<FrozenHistory>)>::new();
-    let mut next_history_id = 1_u64;
+    let mut browsing = Browsing::default();
     let mut last_periodic_drain: Option<Instant> = None;
     // The member names this node has already written to the pairing record.
     // Compared rather than rewritten, so a membership that has not changed
@@ -1173,6 +1161,10 @@ fn run_socket_loop(
         let mut detached = false;
         let mut full_snapshot = republish_name;
         if !shutdown && let Some(client) = client.as_mut() {
+            for answer in browsing.poll() {
+                let _ = client.writer.enqueue(answer);
+                did_work = true;
+            }
             match read_message(&mut client.reader) {
                 Ok(Some(ClientMessage::Input {
                     bytes,
@@ -1204,7 +1196,7 @@ fn run_socket_loop(
                 Ok(Some(ClientMessage::Resize { cols, rows })) => {
                     node.resize(cols, rows)
                         .map_err(|error| io::Error::other(error.to_string()))?;
-                    frozen_scrollback.clear();
+                    browsing.clear();
                     changed = true;
                 }
                 Ok(Some(ClientMessage::ResyncScreen { pane_id })) => {
@@ -1219,65 +1211,12 @@ fn run_socket_loop(
                     offset,
                     request_id,
                 })) => {
-                    // `None` alongside no snapshot means "nothing to report",
-                    // not "nothing went wrong to report": the client shows this
-                    // string on the footer, and a pane that simply has no
-                    // history yet is not something to interrupt anybody about.
-                    let mut unavailable: Option<&'static str> = None;
-                    let (history_id, result) = if let Some(history_id) = history_id {
-                        let result = frozen_scrollback
-                            .get_mut(&history_id)
-                            .filter(|(frozen, _)| *frozen == pane_id)
-                            .map(|(_, history)| (history.total_rows(), history.viewport(offset)));
-                        if result.is_none() {
-                            unavailable = Some(SCROLLBACK_EXPIRED);
-                        }
-                        (history_id, result)
-                    } else {
-                        if frozen_scrollback.len() >= MAX_FROZEN_SCROLLBACK_SESSIONS {
-                            // History browsing is local UI state; evicting old sessions is safe
-                            // because a stale id receives an explicit unavailable response.
-                            frozen_scrollback.clear();
-                        }
-                        frozen_scrollback.retain(|_, (frozen, _)| *frozen != pane_id);
-                        let history_id = next_history_id;
-                        next_history_id = next_history_id.wrapping_add(1).max(1);
-                        let result = match node.node_local_scrollback(pane_id) {
-                            crate::tui::LocalScrollback::Window(mut history) => {
-                                let window = (history.total_rows(), history.viewport(offset));
-                                frozen_scrollback.insert(history_id, (pane_id, history));
-                                Some(window)
-                            }
-                            // Nothing has scrolled off it yet. The wheel has
-                            // nowhere to go and there is nothing to say about
-                            // that, so the client is told to stay where it is
-                            // and the footer keeps whatever was on it.
-                            crate::tui::LocalScrollback::Empty => None,
-                            crate::tui::LocalScrollback::AlternateScreen => {
-                                unavailable = Some(SCROLLBACK_ALTERNATE_SCREEN);
-                                None
-                            }
-                            crate::tui::LocalScrollback::NotOurs => {
-                                unavailable = Some(SCROLLBACK_NOT_OURS);
-                                None
-                            }
-                        };
-                        (history_id, result)
-                    };
-                    let (total_rows, snapshot) = match result {
-                        Some((total_rows, snapshot)) => (total_rows, Some(snapshot)),
-                        None => (0, None),
-                    };
-                    let unavailable = unavailable.map(String::from);
-                    let _ = client.writer.enqueue(NodeMessage::ScrollbackWindow {
-                        pane_id,
-                        request_id,
-                        history_id,
-                        total_rows,
-                        offset: offset.min(total_rows),
-                        snapshot,
-                        unavailable,
+                    let answer = browsing.query(pane_id, history_id, offset, request_id, || {
+                        node.node_history(pane_id)
                     });
+                    if let Some(answer) = answer {
+                        let _ = client.writer.enqueue(answer);
+                    }
                     did_work = true;
                 }
                 Ok(Some(ClientMessage::SelectionCopy {
@@ -1299,13 +1238,10 @@ fn run_socket_loop(
                         cursor_row,
                         cursor_col,
                     );
-                    let history = frozen_scrollback
-                        .values()
-                        .find(|(frozen, _)| *frozen == pane_id)
-                        .map(|(_, history)| &**history);
                     let _ = client.writer.enqueue(selection_copy_reply(
                         request_id,
-                        node.runtime.node_selection_text(selection, history),
+                        node.runtime
+                            .node_selection_text(selection, browsing.history_of(pane_id)),
                     ));
                     did_work = true;
                 }
@@ -1413,6 +1349,7 @@ fn run_socket_loop(
         {
             let _ = client.reader.get_ref().shutdown(Shutdown::Both);
             client.writer.close();
+            browsing.clear();
             let _ = gate.detach(client.generation);
             // The panes stay up and keep taking input; the person watching them
             // does not. Presence has to say the second without touching the
@@ -2552,6 +2489,7 @@ where
                 crate::tui::NodeScreenSnapshot::Remote {
                     sequence,
                     kitty_keyboard_active,
+                    has_history,
                 } => {
                     if sequences.get(&pane_id) == Some(&sequence) {
                         None
@@ -2563,7 +2501,7 @@ where
                                 snapshot: remote_snapshot(pane_id)?,
                                 kitty_keyboard_active,
                             },
-                            0,
+                            u64::from(has_history),
                             0,
                             false,
                         ))
@@ -2693,8 +2631,8 @@ impl SharedLayoutNode {
     ) {
         self.runtime.node_snapshot()
     }
-    pub(crate) fn node_local_scrollback(&self, pane_id: u64) -> crate::tui::LocalScrollback {
-        self.runtime.node_local_scrollback(pane_id)
+    pub(crate) fn node_history(&self, pane_id: u64) -> PaneHistory {
+        self.runtime.node_history(pane_id)
     }
     pub(crate) fn node_remote_snapshot(&self, pane_id: u64) -> Option<Vec<u8>> {
         self.runtime.node_remote_snapshot(pane_id)
@@ -3351,6 +3289,7 @@ mod tests {
         let remote = || crate::tui::NodeScreenSnapshot::Remote {
             sequence: 1,
             kitty_keyboard_active: false,
+            has_history: false,
         };
         let initial = BTreeMap::from([(1, remote())]);
         let updates = pane_screen_updates(initial, &sequences, |_| {
@@ -3789,7 +3728,7 @@ mod tests {
                 request_id: 9,
                 text: None,
                 unavailable: Some(reason),
-            } if reason == SCROLLBACK_EXPIRED
+            } if reason == crate::browse::EXPIRED
         ));
     }
 }

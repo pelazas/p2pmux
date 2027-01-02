@@ -235,6 +235,8 @@ pub fn run_host(mut runtime: HostPaneRuntime) -> Result<(), Box<dyn Error>> {
                         | LeaseDecision::RejectStaleRequest => {}
                     }
                 }
+                // Never offered to the guests of a single shared pane.
+                HostControlEvent::ReadHistory { .. } => {}
                 HostControlEvent::ReleaseControl { peer_id } => {
                     if runtime.lease.state().controller_peer_id == peer_id
                         && let Some(state) = runtime.lease.clear_controller(Instant::now())?

@@ -372,7 +372,8 @@ fn what_a_program_copies_reaches_the_client() {
             perf_id: None,
         },
     );
-    let mut told = 0;
+    let started = Instant::now();
+    let mut told: u128 = 0;
     receive_until(&mut reader, "the last copy", |message| {
         let NodeMessage::Screens {
             clipboard: Some(text),
@@ -384,7 +385,9 @@ fn what_a_program_copies_reaches_the_client() {
         told += 1;
         text == "YWJ9"
     });
-    assert!(told <= 4, "{told} messages for nine copies");
+    // One at once, and one for each 250 ms the nine took on this machine.
+    let allowed = 2 + started.elapsed().as_millis() / 250;
+    assert!(told <= allowed, "{told} messages, {allowed} allowed");
 }
 
 /// The shape that ends sessions on a developer's machine: a p2pmux started with

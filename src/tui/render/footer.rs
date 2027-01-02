@@ -749,7 +749,7 @@ mod tests {
             "",
             "that scrollback expired — scroll again",
             "a full-screen program owns this pane",
-            "that pane's history is on another machine",
+            "that pane's machine needs a newer p2pmux",
             "coordinator unreachable; panes still live, structure frozen",
             "local scrollback is unavailable for this pane (remote, alternate screen, or stale history)",
         ];

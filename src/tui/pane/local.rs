@@ -169,10 +169,16 @@ impl SharedLocalPane {
             changed = true;
         }
         while let Ok(event) = self.control_rx.try_recv() {
+            // Before the check below: what a program printed is still there once it has exited.
+            if let HostControlEvent::ReadHistory { reply } = event {
+                let _ = reply.send(Box::new(self.screen.freeze()));
+                continue;
+            }
             if self.exited {
                 continue;
             }
             match event {
+                HostControlEvent::ReadHistory { .. } => {}
                 HostControlEvent::Input { peer_id, input } => {
                     if self.locked && peer_id != self.host_peer_id {
                         continue;
